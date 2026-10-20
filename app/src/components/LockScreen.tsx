@@ -204,12 +204,39 @@ function PatternGrid({
     setPath([...p]);
   };
 
+  // Recent finger position, for the direction of motion.
+  const trail = useRef<{ x: number; y: number } | null>(null);
+
   const hit = (x: number, y: number) => {
     const cs = centers();
-    // Forgiving targets, but not so big that passing near a dot on a diagonal catches it.
-    const radius = Math.abs(cs[1].x - cs[0].x) * 0.42;
-    const i = cs.findIndex((c) => Math.hypot(c.x - x, c.y - y) < radius);
-    if (i >= 0) add(i);
+    const gap = Math.abs(cs[1].x - cs[0].x);
+    const p = pathRef.current;
+    const prev = trail.current;
+    const vx = prev ? x - prev.x : 0;
+    const vy = prev ? y - prev.y : 0;
+    const speed = Math.hypot(vx, vy);
+    if (!prev || speed > gap * 0.06) trail.current = { x, y }; // sample every few px
+    // Magnetic pull, like KeepSafe: a dot the finger is moving straight toward snaps in
+    // early (58% of the gap). Others keep a 42% radius, so brushing past one on a
+    // diagonal doesn't catch it.
+    let best = -1;
+    let bestScore = Infinity;
+    cs.forEach((c, i) => {
+      if (p.includes(i)) return;
+      const ux = c.x - x;
+      const uy = c.y - y;
+      const d = Math.hypot(ux, uy);
+      let radius = gap * 0.42;
+      if (p.length && speed > 1 && d > 0) {
+        const cos = (vx * ux + vy * uy) / (speed * d);
+        if (cos > 0.9) radius = gap * 0.58; // within ~25° of the direction of travel
+      }
+      if (d < radius && d / radius < bestScore) {
+        best = i;
+        bestScore = d / radius;
+      }
+    });
+    if (best >= 0) add(best);
   };
 
   const local = (e: React.PointerEvent) => {
@@ -268,6 +295,7 @@ function PatternGrid({
           /* not capturable (e.g. synthetic events); moves still arrive while over the grid */
         }
         drawing.current = true;
+        trail.current = null;
         pathRef.current = [];
         setPath([]);
         const pt = local(e);
