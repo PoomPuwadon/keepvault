@@ -232,6 +232,12 @@ function Unlocked({
   stagingRef.current = staging;
   useEffect(() => () => stagingRef.current.forEach((u) => u.previewUrl && URL.revokeObjectURL(u.previewUrl)), []);
 
+  // Older items were dated by file time; quietly re-read their real "taken" dates.
+  useEffect(() => {
+    const t = setTimeout(() => vault.backfillTakenDates().catch(() => {}), 3000);
+    return () => clearTimeout(t);
+  }, [vault]);
+
   // Mirror the durable outbox, and commit finished uploads into the index.
   useEffect(() => {
     let live = true;

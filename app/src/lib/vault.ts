@@ -11,6 +11,7 @@ import {
   type Keyring,
 } from "./crypto";
 import { cacheClear, cacheDelete, cacheGet, cachePut } from "./idb";
+import { fileReader, takenDate, type ReadAt } from "./dates";
 import { analyze } from "./media";
 import { deleteBlob, deleteRecord, getBlob, listRecords, putBlob, putRecord, uploader, type OutboxRecord } from "./outbox";
 
@@ -67,7 +68,7 @@ export interface Item {
   mime: string;
   size: number;
   album: string;
-  taken: number; // file lastModified
+  taken: number; // when it was taken (EXIF / video header), else the file's lastModified
   added: number;
   chunks: number;
   thumb: boolean;
@@ -77,6 +78,8 @@ export interface Item {
   trashed?: number;
   fav?: boolean;
   rot?: number; // clockwise degrees: 0, 90, 180, 270 (non-destructive)
+  /** Where `taken` came from: the photo's own metadata, or none found (file time kept). */
+  dated?: "meta" | "none";
 }
 
 export interface VaultIndex {
@@ -382,13 +385,16 @@ export class Vault {
       onProgress?.((n + 1) / chunks);
     }
 
+    const mime = file.type || "application/octet-stream";
+    const shot = await takenDate(mime, file.size, fileReader(file));
     const item: Item = {
       id,
       name: file.name || "untitled",
-      mime: file.type || "application/octet-stream",
+      mime,
       size: file.size,
       album,
-      taken: file.lastModified || Date.now(),
+      taken: shot ?? (file.lastModified || Date.now()),
+      dated: shot ? "meta" : "none",
       added: Date.now(),
       chunks,
       thumb: !!info.thumb,
@@ -415,6 +421,66 @@ export class Vault {
       }
     }
     return out;
+  }
+
+  /** Random-access reader over an item's encrypted chunks (local outbox copy first). */
+  private chunkReader(item: Item): ReadAt {
+    const cache = new Map<number, Promise<ArrayBuffer>>();
+    const chunk = (n: number) => {
+      let p = cache.get(n);
+      if (!p) {
+        const k = chunkKey(item.id, n);
+        p = (async () => {
+          const local = await getBlob(k);
+          const enc = local ?? (await this.api.get(k))?.data;
+          if (!enc) throw new Error("missing chunk");
+          return decrypt(this.key, enc, k);
+        })();
+        cache.set(n, p);
+      }
+      return p;
+    };
+    return async (offset, length) => {
+      const end = Math.min(item.size, offset + length);
+      const out = new Uint8Array(Math.max(0, end - offset));
+      for (let pos = offset; pos < end; ) {
+        const n = Math.floor(pos / CHUNK_SIZE);
+        const buf = new Uint8Array(await chunk(n));
+        const from = pos - n * CHUNK_SIZE;
+        const take = Math.min(buf.length - from, end - pos);
+        out.set(buf.subarray(from, from + take), pos - offset);
+        pos += take;
+      }
+      return out.buffer;
+    };
+  }
+
+  /**
+   * One-off fix for items imported before dates were read from metadata:
+   * re-read the real "taken" date and save in batches. Stops quietly on lock.
+   */
+  async backfillTakenDates(): Promise<number> {
+    const todo = this.index.items.filter((i) => !i.dated && (i.mime.startsWith("image/") || i.mime.startsWith("video/")));
+    let fixed = 0;
+    for (let i = 0; i < todo.length; i += 10) {
+      const results: [string, number | null][] = [];
+      for (const it of todo.slice(i, i + 10)) {
+        if (!this.key) return fixed; // locked
+        results.push([it.id, await takenDate(it.mime, it.size, this.chunkReader(it))]);
+      }
+      await this.mutate((idx) => {
+        for (const [id, t] of results) {
+          const it = idx.items.find((x) => x.id === id);
+          if (!it || it.dated) continue;
+          if (t) {
+            it.taken = t;
+            it.dated = "meta";
+            fixed++;
+          } else it.dated = "none";
+        }
+      });
+    }
+    return fixed;
   }
 
   /** Drop a photo that isn't backed up yet: removes it from the outbox (and R2, if partly sent). */
