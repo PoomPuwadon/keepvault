@@ -1,0 +1,488 @@
+import { Api, ApiError, PreconditionFailed } from "./api";
+import {
+  createVaultKey,
+  decrypt,
+  decryptJson,
+  encrypt,
+  encryptJson,
+  randomId,
+  unwrapVaultKey,
+  wrapVaultKey,
+  type Keyring,
+} from "./crypto";
+import { cacheClear, cacheDelete, cacheGet, cachePut } from "./idb";
+import { analyze } from "./media";
+
+// R2 layout (everything except the keyring is AES-GCM ciphertext):
+//   v1/keyring.json    wrapped vault key + KDF params, one per unlock method (PIN, pattern)
+//   v1/index           encrypted JSON: albums + item metadata
+//   v1/t/<id>          encrypted thumbnail (JPEG)
+//   v1/f/<id>/<n>      encrypted file chunk n
+const P = "v1/";
+const KEYRING = `${P}keyring.json`;
+const INDEX = `${P}index`;
+const thumbKey = (id: string) => `${P}t/${id}`;
+const chunkKey = (id: string, n: number) => `${P}f/${id}/${n}`;
+
+export const CHUNK_SIZE = 4 * 1024 * 1024;
+const PARALLEL = 3;
+
+export type LockKind = "pin" | "pattern";
+
+/** The vault key, wrapped once per unlock method. Stored in R2 and on each device. */
+export interface KeyringSet {
+  v: 2;
+  primary: LockKind;
+  pin?: Keyring;
+  pattern?: Keyring;
+}
+
+/** Upgrade a v1 single-PIN keyring. */
+export function toKeyringSet(raw: Keyring | KeyringSet): KeyringSet {
+  return "wrapped" in raw ? { v: 2, primary: "pin", pin: raw } : raw;
+}
+
+/** The secret fed to the KDF. Prefixing patterns keeps PIN "1234" and pattern 1-2-3-4 distinct. */
+export function lockSecret(kind: LockKind, value: string): string {
+  return kind === "pattern" ? `pattern:${value}` : value;
+}
+
+export type SortMode = "added" | "created" | "custom";
+export type GroupMode = "none" | "day" | "month";
+
+export interface Album {
+  id: string;
+  name: string;
+  created: number;
+  cover?: string; // item id; default is the first item in the album's sort order
+  sort?: SortMode; // default "added"
+  group?: GroupMode; // default "none"
+  order?: string[]; // item ids, used when sort === "custom"
+}
+
+export interface Item {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  album: string;
+  taken: number; // file lastModified
+  added: number;
+  chunks: number;
+  thumb: boolean;
+  w?: number;
+  h?: number;
+  dur?: number;
+  trashed?: number;
+  fav?: boolean;
+  rot?: number; // clockwise degrees: 0, 90, 180, 270 (non-destructive)
+}
+
+export interface VaultIndex {
+  v: 1;
+  albums: Album[];
+  items: Item[];
+}
+
+export const MAIN_ALBUM = "main";
+
+function emptyIndex(): VaultIndex {
+  return { v: 1, albums: [{ id: MAIN_ALBUM, name: "Main Album", created: Date.now() }], items: [] };
+}
+
+const te = new TextEncoder();
+const td = new TextDecoder();
+
+export class Vault {
+  index: VaultIndex = emptyIndex();
+  private etag = "";
+  private listeners = new Set<() => void>();
+  private thumbUrls = new Map<string, Promise<string | null>>();
+  version = 0;
+
+  private constructor(
+    readonly api: Api,
+    private key: CryptoKey,
+    private token: string,
+  ) {}
+
+  // --- lifecycle ------------------------------------------------------------
+
+  /** Checks the server and reports whether a vault already exists there. */
+  static async probe(apiBase: string, token: string): Promise<KeyringSet | null> {
+    const api = new Api(apiBase, token);
+    if (!(await api.health().catch(() => false))) throw new Error("Can't reach the server. Check the URL.");
+    try {
+      const got = await api.get(KEYRING);
+      return got ? toKeyringSet(JSON.parse(td.decode(got.data))) : null;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) throw new Error("The access token was rejected.");
+      throw e;
+    }
+  }
+
+  static async create(
+    apiBase: string,
+    token: string,
+    kind: LockKind,
+    value: string,
+  ): Promise<{ vault: Vault; keys: KeyringSet }> {
+    const api = new Api(apiBase, token);
+    const key = await createVaultKey();
+    const keys: KeyringSet = { v: 2, primary: kind, [kind]: await wrapVaultKey(key, lockSecret(kind, value), token) };
+    try {
+      await api.put(KEYRING, te.encode(JSON.stringify(keys)), { createOnly: true });
+    } catch (e) {
+      if (e instanceof PreconditionFailed) throw new Error("A vault already exists on this server.");
+      throw e;
+    }
+    const vault = new Vault(api, key, token);
+    vault.etag = await api.put(INDEX, await encryptJson(key, vault.index, INDEX));
+    return { vault, keys };
+  }
+
+  /** Throws "wrong_secret" when the PIN/pattern doesn't unwrap the keyring. */
+  static async unlock(apiBase: string, token: string, keys: KeyringSet, kind: LockKind, value: string): Promise<Vault> {
+    const ring = keys[kind];
+    if (!ring) throw new Error("wrong_secret");
+    let key: CryptoKey;
+    try {
+      key = await unwrapVaultKey(ring, lockSecret(kind, value), token);
+    } catch {
+      throw new Error("wrong_secret");
+    }
+    const vault = new Vault(new Api(apiBase, token), key, token);
+    await vault.refresh();
+    return vault;
+  }
+
+  /** Set or replace one unlock method. The other method keeps working. */
+  async setLock(keys: KeyringSet, kind: LockKind, value: string, makePrimary = false): Promise<KeyringSet> {
+    const next: KeyringSet = {
+      ...keys,
+      [kind]: await wrapVaultKey(this.key, lockSecret(kind, value), this.token),
+      primary: makePrimary ? kind : keys.primary,
+    };
+    await this.api.put(KEYRING, te.encode(JSON.stringify(next)));
+    return next;
+  }
+
+  /** The server's keyring, if another device changed it. Call after unlocking. */
+  async syncKeys(local: KeyringSet): Promise<KeyringSet | null> {
+    const got = await this.api.get(KEYRING);
+    if (!got) return null;
+    const remote = toKeyringSet(JSON.parse(td.decode(got.data)));
+    return JSON.stringify(remote) === JSON.stringify(local) ? null : remote;
+  }
+
+  /** Remove an unlock method; at least one must remain. */
+  async removeLock(keys: KeyringSet, kind: LockKind): Promise<KeyringSet> {
+    const other: LockKind = kind === "pin" ? "pattern" : "pin";
+    if (!keys[other]) throw new Error("Set up another way to unlock first.");
+    const next: KeyringSet = { ...keys, primary: other };
+    delete next[kind];
+    await this.api.put(KEYRING, te.encode(JSON.stringify(next)));
+    return next;
+  }
+
+  /** Forget the key and every decrypted object URL. */
+  lock() {
+    for (const p of this.thumbUrls.values()) p.then((u) => u && URL.revokeObjectURL(u));
+    this.thumbUrls.clear();
+    this.listeners.clear();
+    // Drop the reference; GC takes care of the CryptoKey.
+    (this as unknown as { key: CryptoKey | null }).key = null;
+  }
+
+  async changePin(newPin: string): Promise<Keyring> {
+    const keyring = await wrapVaultKey(this.key, newPin, this.token);
+    await this.api.put(KEYRING, te.encode(JSON.stringify(keyring)));
+    return keyring;
+  }
+
+  // --- index ----------------------------------------------------------------
+
+  subscribe(fn: () => void) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit() {
+    this.version++;
+    for (const fn of this.listeners) fn();
+  }
+
+  async refresh() {
+    const got = await this.api.get(INDEX);
+    if (!got) {
+      this.index = emptyIndex();
+      this.etag = await this.api.put(INDEX, await encryptJson(this.key, this.index, INDEX), { createOnly: true });
+    } else {
+      this.index = await decryptJson<VaultIndex>(this.key, got.data, INDEX);
+      this.etag = got.etag;
+    }
+    this.emit();
+  }
+
+  /**
+   * Apply a change to the index with optimistic concurrency: if another device
+   * wrote in between, re-read and re-apply.
+   */
+  async mutate(fn: (idx: VaultIndex) => void) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const next = structuredClone(this.index);
+      fn(next);
+      try {
+        this.etag = await this.api.put(INDEX, await encryptJson(this.key, next, INDEX), { ifMatch: this.etag });
+        this.index = next;
+        this.emit();
+        return;
+      } catch (e) {
+        if (!(e instanceof PreconditionFailed)) throw e;
+        await this.refresh();
+      }
+    }
+    throw new Error("The vault is busy on another device. Try again.");
+  }
+
+  // --- albums ---------------------------------------------------------------
+
+  createAlbum(name: string) {
+    const album: Album = { id: randomId(), name: name.trim() || "Untitled", created: Date.now() };
+    return this.mutate((idx) => idx.albums.push(album)).then(() => album);
+  }
+
+  renameAlbum(id: string, name: string) {
+    return this.mutate((idx) => {
+      const a = idx.albums.find((x) => x.id === id);
+      if (a) a.name = name.trim() || a.name;
+    });
+  }
+
+  /** Albums can only be deleted once they're empty (trashed items don't count). */
+  deleteAlbum(id: string) {
+    if (id === MAIN_ALBUM) return Promise.reject(new Error("The main album can't be deleted."));
+    if (albumItems(this.index, id).length) return Promise.reject(new Error("Move or delete its photos first."));
+    return this.mutate((idx) => {
+      idx.albums = idx.albums.filter((a) => a.id !== id);
+      for (const it of idx.items) if (it.album === id) it.album = MAIN_ALBUM; // trashed leftovers
+    });
+  }
+
+  setCover(albumId: string, itemId: string) {
+    return this.updateAlbum(albumId, (a) => (a.cover = itemId));
+  }
+
+  setSort(albumId: string, sort: SortMode) {
+    return this.updateAlbum(albumId, (a, idx) => {
+      // Seed the custom order from what the person is looking at right now.
+      if (sort === "custom" && !a.order?.length) a.order = sortItems(albumItems(idx, a.id), a).map((i) => i.id);
+      a.sort = sort;
+    });
+  }
+
+  setGroup(albumId: string, group: GroupMode) {
+    return this.updateAlbum(albumId, (a) => (a.group = group));
+  }
+
+  /** Move `id` to position `to` in the album's custom order. */
+  reorder(albumId: string, id: string, to: number) {
+    return this.updateAlbum(albumId, (a, idx) => {
+      const ids = sortItems(albumItems(idx, a.id), { ...a, sort: "custom" }).map((i) => i.id);
+      const from = ids.indexOf(id);
+      if (from < 0) return;
+      ids.splice(from, 1);
+      ids.splice(Math.max(0, Math.min(to, ids.length)), 0, id);
+      a.order = ids;
+      a.sort = "custom";
+    });
+  }
+
+  private updateAlbum(id: string, fn: (a: Album, idx: VaultIndex) => void) {
+    return this.mutate((idx) => {
+      const a = idx.albums.find((x) => x.id === id);
+      if (a) fn(a, idx);
+    });
+  }
+
+  // --- items ----------------------------------------------------------------
+
+  toggleFavorite(id: string) {
+    return this.mutate((idx) => {
+      const it = idx.items.find((i) => i.id === id);
+      if (it) it.fav = !it.fav;
+    });
+  }
+
+  /** Rotate 90° counter-clockwise, like the viewer's rotate button. Non-destructive. */
+  rotate(id: string) {
+    return this.mutate((idx) => {
+      const it = idx.items.find((i) => i.id === id);
+      if (it) it.rot = ((((it.rot ?? 0) - 90) % 360) + 360) % 360;
+    });
+  }
+
+  async importFile(file: File, album: string, onProgress?: (fraction: number) => void): Promise<Item> {
+    const id = randomId();
+    const chunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const info = await analyze(file);
+
+    let done = 0;
+    const report = () => onProgress?.(done / (chunks + 1));
+
+    if (info.thumb) {
+      const k = thumbKey(id);
+      const enc = await encrypt(this.key, await info.thumb.arrayBuffer(), k);
+      await this.api.put(k, enc);
+      cachePut(k, enc.buffer);
+    }
+    done++;
+    report();
+
+    await pool(chunks, PARALLEL, async (n) => {
+      const k = chunkKey(id, n);
+      const plain = await file.slice(n * CHUNK_SIZE, (n + 1) * CHUNK_SIZE).arrayBuffer();
+      await this.api.put(k, await encrypt(this.key, plain, k));
+      done++;
+      report();
+    });
+
+    const item: Item = {
+      id,
+      name: file.name || "untitled",
+      mime: file.type || "application/octet-stream",
+      size: file.size,
+      album,
+      taken: file.lastModified || Date.now(),
+      added: Date.now(),
+      chunks,
+      thumb: !!info.thumb,
+      w: info.w,
+      h: info.h,
+      dur: info.dur,
+    };
+    await this.mutate((idx) => idx.items.push(item));
+    return item;
+  }
+
+  thumbUrl(item: Item): Promise<string | null> {
+    if (!item.thumb) return Promise.resolve(null);
+    let p = this.thumbUrls.get(item.id);
+    if (!p) {
+      p = (async () => {
+        const k = thumbKey(item.id);
+        let enc = await cacheGet(k);
+        if (!enc) {
+          const got = await this.api.get(k);
+          if (!got) return null;
+          enc = got.data;
+          cachePut(k, enc);
+        }
+        const plain = await decrypt(this.key, enc, k);
+        return URL.createObjectURL(new Blob([plain], { type: "image/jpeg" }));
+      })().catch(() => null);
+      this.thumbUrls.set(item.id, p);
+    }
+    return p;
+  }
+
+  async fileBlob(item: Item, onProgress?: (fraction: number) => void, signal?: AbortSignal): Promise<Blob> {
+    const parts: ArrayBuffer[] = new Array(item.chunks);
+    let done = 0;
+    await pool(item.chunks, PARALLEL, async (n) => {
+      const k = chunkKey(item.id, n);
+      const got = await this.api.get(k, signal);
+      if (!got) throw new Error("A part of this file is missing on the server.");
+      parts[n] = await decrypt(this.key, got.data, k);
+      done++;
+      onProgress?.(done / item.chunks);
+    });
+    return new Blob(parts, { type: item.mime });
+  }
+
+  trash(ids: string[]) {
+    const set = new Set(ids);
+    const now = Date.now();
+    return this.mutate((idx) => idx.items.forEach((it) => set.has(it.id) && (it.trashed = now)));
+  }
+
+  restore(ids: string[]) {
+    const set = new Set(ids);
+    return this.mutate((idx) =>
+      idx.items.forEach((it) => {
+        if (!set.has(it.id)) return;
+        delete it.trashed;
+        if (!idx.albums.some((a) => a.id === it.album)) it.album = MAIN_ALBUM;
+      }),
+    );
+  }
+
+  move(ids: string[], album: string) {
+    const set = new Set(ids);
+    return this.mutate((idx) => idx.items.forEach((it) => set.has(it.id) && (it.album = album)));
+  }
+
+  async deleteForever(ids: string[]) {
+    const set = new Set(ids);
+    const doomed = this.index.items.filter((it) => set.has(it.id));
+    // Drop from the index first so a crash can only leave orphaned ciphertext, never broken entries.
+    await this.mutate((idx) => (idx.items = idx.items.filter((it) => !set.has(it.id))));
+    const keys: string[] = [];
+    for (const it of doomed) {
+      for (let n = 0; n < it.chunks; n++) keys.push(chunkKey(it.id, n));
+      if (it.thumb) {
+        keys.push(thumbKey(it.id));
+        cacheDelete(thumbKey(it.id));
+      }
+      this.thumbUrls.get(it.id)?.then((u) => u && URL.revokeObjectURL(u));
+      this.thumbUrls.delete(it.id);
+    }
+    if (keys.length) await this.api.delete(keys);
+  }
+
+  /** Items trashed more than 30 days ago are purged on unlock. */
+  async purgeOldTrash() {
+    const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+    const old = this.index.items.filter((it) => it.trashed && it.trashed < cutoff).map((it) => it.id);
+    if (old.length) await this.deleteForever(old);
+  }
+
+  static clearLocalCache() {
+    return cacheClear();
+  }
+}
+
+async function pool(count: number, width: number, fn: (i: number) => Promise<void>) {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(width, count) }, async () => {
+    while (next < count) await fn(next++);
+  });
+  await Promise.all(workers);
+}
+
+// --- queries shared by the UI ----------------------------------------------
+
+export function albumItems(idx: VaultIndex, albumId: string): Item[] {
+  return idx.items.filter((i) => !i.trashed && i.album === albumId);
+}
+
+export function sortItems(items: Item[], album: Pick<Album, "sort" | "order">): Item[] {
+  const list = [...items];
+  switch (album.sort ?? "added") {
+    case "created":
+      return list.sort((a, b) => b.taken - a.taken);
+    case "custom": {
+      const pos = new Map((album.order ?? []).map((id, i) => [id, i]));
+      // Items not placed yet (new imports) come first, newest first.
+      const key = (i: Item) => pos.get(i.id) ?? -i.added;
+      return list.sort((a, b) => key(a) - key(b));
+    }
+    default:
+      return list.sort((a, b) => b.added - a.added);
+  }
+}
+
+export function albumCover(idx: VaultIndex, album: Album): Item | undefined {
+  const items = albumItems(idx, album.id);
+  return items.find((i) => i.id === album.cover) ?? sortItems(items, album)[0];
+}

@@ -1,0 +1,263 @@
+import { ChevronLeftIcon, EllipsisIcon, FolderInputIcon, HeartIcon, ImagesIcon, InfoIcon, RotateCcwIcon, ShareIcon, Trash2Icon, Undo2Icon } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { formatBytes } from "../lib/media";
+import { exportFile } from "../lib/platform";
+import { resumeAutoLock, suspendAutoLock } from "../lib/privacy";
+import type { Vault } from "../lib/vault";
+import { Glass, IconButton, Sheet } from "./ui";
+
+interface Props {
+  vault: Vault;
+  ids: string[];
+  start: number;
+  onClose: () => void;
+  toast: (msg: string, undo?: () => void) => void;
+}
+
+export function Viewer({ vault, ids: initialIds, start, onClose, toast }: Props) {
+  const [ids, setIds] = useState(initialIds);
+  const [index, setIndex] = useState(start);
+  const [url, setUrl] = useState<string | null>(null);
+  const [thumb, setThumb] = useState<string | null>(null);
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState("");
+  const [chrome, setChrome] = useState(true);
+  const [panel, setPanel] = useState<null | "menu" | "info" | "move">(null);
+  const blobRef = useRef<Blob | null>(null);
+  const touch = useRef<{ x: number; y: number } | null>(null);
+
+  const item = vault.index.items.find((i) => i.id === ids[index]);
+
+  useEffect(() => {
+    if (!item) return;
+    const ac = new AbortController();
+    let objectUrl: string | null = null;
+    setUrl(null);
+    setError("");
+    setProgress(0);
+    blobRef.current = null;
+    vault.thumbUrl(item).then((t) => !ac.signal.aborted && setThumb(t));
+    vault
+      .fileBlob(item, setProgress, ac.signal)
+      .then((blob) => {
+        if (ac.signal.aborted) return;
+        blobRef.current = blob;
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      })
+      .catch((e) => !ac.signal.aborted && setError((e as Error).message));
+    return () => {
+      ac.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [item?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!ids.length) onClose();
+  }, [ids, onClose]);
+
+  // Fullscreen video (iOS hands it to the system player) shouldn't count as leaving the app.
+  useEffect(() => {
+    const begin = () => suspendAutoLock(6 * 60 * 60 * 1000);
+    const end = () => resumeAutoLock();
+    const onFs = () => (document.fullscreenElement ? begin() : end());
+    document.addEventListener("fullscreenchange", onFs);
+    document.addEventListener("webkitbeginfullscreen", begin, true);
+    document.addEventListener("webkitendfullscreen", end, true);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFs);
+      document.removeEventListener("webkitbeginfullscreen", begin, true);
+      document.removeEventListener("webkitendfullscreen", end, true);
+      end();
+    };
+  }, []);
+
+  const step = (d: number) => setIndex((i) => Math.min(ids.length - 1, Math.max(0, i + d)));
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (panel) return;
+      if (e.key === "ArrowRight") step(1);
+      else if (e.key === "ArrowLeft") step(-1);
+      else if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  if (!item) return null;
+  const isVideo = item.mime.startsWith("video/");
+  const isImage = item.mime.startsWith("image/");
+  const isTrashed = !!item.trashed;
+  const rot = item.rot ?? 0;
+  const sideways = rot % 180 !== 0;
+
+  const removeCurrent = () => {
+    const next = ids.filter((_, i) => i !== index);
+    setIds(next);
+    setIndex((i) => Math.min(i, next.length - 1));
+  };
+
+  const doDelete = async () => {
+    const id = item.id;
+    try {
+      if (isTrashed) {
+        await vault.restore([id]);
+        toast("Restored");
+      } else {
+        await vault.trash([id]);
+        toast("Moved to Trash", () => vault.restore([id]));
+      }
+      removeCurrent();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const doExport = async () => {
+    if (!blobRef.current) return toast("Still decrypting…");
+    try {
+      await exportFile(blobRef.current, item.name);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const mediaStyle = rot
+    ? { transform: `rotate(${rot}deg)`, ...(sideways ? { maxWidth: "100dvh", maxHeight: "100vw" } : {}) }
+    : undefined;
+
+  return (
+    <div
+      className="viewer"
+      role="dialog"
+      aria-modal="true"
+      aria-label={item.name}
+      onTouchStart={(e) => (touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY })}
+      onTouchEnd={(e) => {
+        if (!touch.current || e.touches.length) return;
+        const dx = e.changedTouches[0].clientX - touch.current.x;
+        const dy = e.changedTouches[0].clientY - touch.current.y;
+        touch.current = null;
+        if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) step(dx < 0 ? 1 : -1);
+        else if (dy > 120 && Math.abs(dy) > Math.abs(dx)) onClose();
+      }}
+    >
+      <div className="viewer-stage" onClick={() => !isVideo && setChrome((c) => !c)}>
+        {url && isImage && <img src={url} alt={item.name} draggable={false} style={mediaStyle} />}
+        {url && isVideo && <video src={url} controls autoPlay playsInline style={mediaStyle} />}
+        {url && !isImage && !isVideo && (
+          <div className="viewer-file">
+            <p>{item.name}</p>
+            <p className="muted">{formatBytes(item.size)}</p>
+          </div>
+        )}
+        {!url && (
+          <>
+            {thumb && <img src={thumb} alt="" className="viewer-placeholder" style={mediaStyle} />}
+            <div className="viewer-progress">
+              {error ? (
+                <span className="error">{error}</span>
+              ) : (
+                <div className="progress" role="progressbar" aria-label="Decrypting" aria-valuenow={Math.round(progress * 100)}>
+                  <div style={{ width: `${Math.round(progress * 100)}%` }} />
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      {chrome && (
+        <>
+          <header className="viewer-top">
+            <Glass clear>
+              <IconButton icon={ChevronLeftIcon} label="Back" onClick={onClose} />
+            </Glass>
+            <span className="spacer" />
+            <Glass clear>
+            {(isImage || isVideo) && !isTrashed && (
+              <IconButton
+                icon={RotateCcwIcon}
+                label="Rotate"
+                onClick={() => vault.rotate(item.id).catch((e) => toast((e as Error).message))}
+              />
+            )}
+            <IconButton icon={EllipsisIcon} label="More options" onClick={() => setPanel("menu")} />
+            </Glass>
+          </header>
+          <footer className="viewer-bottom">
+            <Glass clear className="viewer-actions">
+            <IconButton icon={ShareIcon} label="Export" onClick={doExport} disabled={!url} />
+            {isTrashed ? (
+              <span className="icon-btn-spacer" aria-hidden="true" />
+            ) : (
+              <IconButton
+                icon={HeartIcon}
+                filled={!!item.fav}
+                label={item.fav ? "Remove from favorites" : "Add to favorites"}
+                pressed={!!item.fav}
+                className={item.fav ? "fav-on" : ""}
+                onClick={() => vault.toggleFavorite(item.id).catch((e) => toast((e as Error).message))}
+              />
+            )}
+            <IconButton icon={isTrashed ? Undo2Icon : Trash2Icon} label={isTrashed ? "Restore" : "Delete"} onClick={doDelete} />
+            </Glass>
+          </footer>
+        </>
+      )}
+
+      {panel === "menu" && (
+        <Sheet
+          onClose={() => setPanel(null)}
+          items={[
+            { icon: InfoIcon, label: "Details", onSelect: () => setPanel("info") },
+            ...(!isTrashed
+              ? [
+                  { icon: FolderInputIcon, label: "Move to album", onSelect: () => setPanel("move") },
+                  {
+                    icon: ImagesIcon,
+                    label: "Use as album cover",
+                    onSelect: () => {
+                      setPanel(null);
+                      vault.setCover(item.album, item.id).then(() => toast("Cover updated"));
+                    },
+                  },
+                ]
+              : []),
+          ]}
+        />
+      )}
+      {panel === "move" && (
+        <Sheet
+          title="Move to"
+          onClose={() => setPanel(null)}
+          items={vault.index.albums
+            .filter((a) => a.id !== item.album)
+            .map((a) => ({
+              label: a.name,
+              onSelect: () => {
+                setPanel(null);
+                vault.move([item.id], a.id).then(() => {
+                  toast(`Moved to ${a.name}`);
+                  removeCurrent();
+                });
+              },
+            }))}
+        />
+      )}
+      {panel === "info" && (
+        <Sheet
+          title={item.name}
+          onClose={() => setPanel(null)}
+          items={[
+            { label: "Size", value: formatBytes(item.size) },
+            ...(item.w ? [{ label: "Dimensions", value: `${item.w} × ${item.h}` }] : []),
+            { label: "Date created", value: new Date(item.taken).toLocaleString() },
+            { label: "Date added", value: new Date(item.added).toLocaleString() },
+          ]}
+        />
+      )}
+    </div>
+  );
+}
