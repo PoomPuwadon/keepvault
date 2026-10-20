@@ -27,6 +27,7 @@
 /* rem everywhere; on iOS 1rem follows Dynamic Type (17pt by default). */
 html {
   font-size: 100%;
+  touch-action: manipulation; /* no double-tap page zoom; the viewer zooms photos itself */
 }
 @supports (font: -apple-system-body) {
   html {
@@ -983,9 +984,32 @@ p {
 .viewer-stage {
   position: absolute;
   inset: 0;
+  overflow: hidden;
+  /* The app handles pinch/pan itself on every platform; the browser must not. */
+  touch-action: none;
+}
+.zoom-layer {
+  position: absolute;
+  inset: 0;
   display: grid;
   place-items: center;
-  overflow: hidden;
+  transform-origin: center;
+  will-change: transform;
+}
+.viewer-stage.zoomable img {
+  pointer-events: none; /* gestures go to the stage */
+  -webkit-user-drag: none;
+}
+@media (pointer: fine) {
+  .viewer-stage.zoomable {
+    cursor: zoom-in;
+  }
+  .viewer-stage.zoomable.zoomed {
+    cursor: grab;
+  }
+  .viewer-stage.zoomable.zoomed:active {
+    cursor: grabbing;
+  }
 }
 /* A full-screen box with object-fit: contain always shows the whole photo. (max-height:
    100% doesn't resolve inside the grid, so large photos used to overflow, i.e. "zoom in".) */

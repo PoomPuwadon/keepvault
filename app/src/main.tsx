@@ -9,6 +9,10 @@ document.documentElement.classList.add(
   isNative || /Android/i.test(navigator.userAgent) ? "platform-android" : isIOS ? "platform-ios" : "platform-web",
 );
 
+// iOS Safari ignores user-scalable=no: block page pinch-zoom so only the photo viewer zooms
+// (it handles its own gestures). touch-action: manipulation in CSS blocks double-tap zoom.
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <App />

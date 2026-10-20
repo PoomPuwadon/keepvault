@@ -5,6 +5,7 @@ import { exportFile } from "../lib/platform";
 import { resumeAutoLock, suspendAutoLock } from "../lib/privacy";
 import type { Item, Vault } from "../lib/vault";
 import { askConfirm, Glass, IconButton, Sheet } from "./ui";
+import { ZoomStage } from "./ZoomStage";
 
 interface Props {
   /** Photos staged on this device but not in the index yet (they open from local ciphertext). */
@@ -26,7 +27,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
   const [chrome, setChrome] = useState(true);
   const [panel, setPanel] = useState<null | "menu" | "info" | "move">(null);
   const blobRef = useRef<Blob | null>(null);
-  const touch = useRef<{ x: number; y: number } | null>(null);
+  const [nat, setNat] = useState({ w: 0, h: 0 });
 
   const indexed = vault.index.items.find((i) => i.id === ids[index]);
   const item = indexed ?? pendingItems?.find((i) => i.id === ids[index]);
@@ -37,6 +38,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
     const ac = new AbortController();
     let objectUrl: string | null = null;
     setUrl(null);
+    setNat({ w: 0, h: 0 });
     setError("");
     setProgress(0);
     blobRef.current = null;
@@ -148,18 +150,26 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
       role="dialog"
       aria-modal="true"
       aria-label={item.name}
-      onTouchStart={(e) => (touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY })}
-      onTouchEnd={(e) => {
-        if (!touch.current || e.touches.length) return;
-        const dx = e.changedTouches[0].clientX - touch.current.x;
-        const dy = e.changedTouches[0].clientY - touch.current.y;
-        touch.current = null;
-        if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) step(dx < 0 ? 1 : -1);
-        else if (dy > 120 && Math.abs(dy) > Math.abs(dx)) onClose();
-      }}
     >
-      <div className="viewer-stage" onClick={() => !isVideo && setChrome((c) => !c)}>
-        {url && isImage && <img src={url} alt={item.name} draggable={false} style={mediaStyle} />}
+      <ZoomStage
+        natW={url && isImage ? nat.w : 0}
+        natH={url && isImage ? nat.h : 0}
+        sideways={sideways}
+        zoomable={isImage}
+        resetKey={`${item.id}:${rot}`}
+        onTap={() => !isVideo && setChrome((c) => !c)}
+        onSwipe={step}
+        onDismiss={onClose}
+      >
+        {url && isImage && (
+          <img
+            src={url}
+            alt={item.name}
+            draggable={false}
+            style={mediaStyle}
+            onLoad={(e) => setNat({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+          />
+        )}
         {url && isVideo && <video src={url} controls autoPlay playsInline style={mediaStyle} />}
         {url && !isImage && !isVideo && (
           <div className="viewer-file">
@@ -181,7 +191,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
             </div>
           </>
         )}
-      </div>
+      </ZoomStage>
 
       {chrome && (
         <>
