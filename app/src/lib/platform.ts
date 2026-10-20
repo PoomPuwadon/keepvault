@@ -115,6 +115,76 @@ async function exportFileInner(blob: Blob, name: string, taken?: number): Promis
   return { message: `Downloaded ${name}` };
 }
 
+// --- Share ------------------------------------------------------------------
+
+export interface ShareTarget {
+  id: string; // "package/activity"
+  label: string;
+  icon: string; // data: URL
+}
+
+interface ShareTargetsPlugin {
+  list(opts: { mime: string }): Promise<{ targets: ShareTarget[] }>;
+  send(opts: { path: string; mime: string; target?: string }): Promise<void>;
+}
+const ShareTargets = registerPlugin<ShareTargetsPlugin>("ShareTargets");
+
+/** The direct-share app row exists only in the Android app. */
+export const hasShareTargets = isNative;
+/** iPhone / PC: one "Share…" entry backed by the system share sheet, where available. */
+export const canWebShare = !isNative && typeof navigator.canShare === "function";
+
+const USAGE = "keepvault.share-usage.v1";
+const usage = (): Record<string, number> => {
+  try {
+    return JSON.parse(localStorage.getItem(USAGE) ?? "{}");
+  } catch {
+    return {};
+  }
+};
+
+/** Apps that accept this file type, the ones you share to most often first. */
+export async function listShareTargets(mime: string): Promise<ShareTarget[]> {
+  if (!hasShareTargets) return [];
+  const { targets } = await ShareTargets.list({ mime });
+  const u = usage();
+  return targets
+    .map((t, i) => ({ t, i }))
+    .sort((a, b) => (u[b.t.id] ?? 0) - (u[a.t.id] ?? 0) || a.i - b.i)
+    .map((x) => x.t);
+}
+
+/** Send a decrypted file to one app (`target`), or open the full system share menu. */
+export async function shareFile(blob: Blob, name: string, target?: ShareTarget): Promise<void> {
+  const mime = blob.type || "application/octet-stream";
+  // Handing off to another app backgrounds us; don't lock mid-share.
+  suspendAutoLock(5 * 60 * 1000);
+  if (isNative) {
+    const { Filesystem, Directory } = await import("@capacitor/filesystem");
+    const path = `share/${Date.now()}-${name.replace(/[^\w.\-]+/g, "_")}`;
+    const written = await Filesystem.writeFile({ path, data: await blobToBase64(blob), directory: Directory.Cache, recursive: true });
+    try {
+      await ShareTargets.send({ path: written.uri, mime, target: target?.id });
+      if (target) {
+        const u = usage();
+        u[target.id] = (u[target.id] ?? 0) + 1;
+        localStorage.setItem(USAGE, JSON.stringify(u));
+      }
+    } finally {
+      // The receiving app reads the file after we return; give it time, then remove the plaintext.
+      setTimeout(() => Filesystem.deleteFile({ path, directory: Directory.Cache }).catch(() => {}), 2 * 60_000);
+    }
+    return;
+  }
+  try {
+    await navigator.share({ files: [new File([blob], name, { type: mime })] });
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") throw e;
+  } finally {
+    setTimeout(resumeAutoLock, 1500);
+  }
+}
+
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const r = new FileReader();

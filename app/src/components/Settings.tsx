@@ -99,7 +99,7 @@ export function Settings({ vault, cfg, setCfg, go, lock, toast }: Props) {
       ? "Leaving KeepVault for another app, tab or window locks it at once."
       : "KeepVault is covered as soon as you leave it, and locks after the delay above.";
   const privacyNote = isNative
-    ? `${leaveNote} Screenshots, screen recording and the Recents preview are blocked.`
+    ? `${leaveNote} The Recents preview is hidden; screenshots still work.`
     : isIOS && !isStandalonePWA
       ? "Add KeepVault to your Home Screen (Share → Add to Home Screen) for the full app."
       : `${leaveNote} The app switcher shows a blank card.`;

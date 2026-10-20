@@ -2,7 +2,7 @@
 
 A private photo & video vault in the style of KeepSafe, backed by **your own Cloudflare R2 bucket**.
 
-- **Android:** a real installable app (Capacitor). The OS hides it in Recents and blocks screenshots and screen recording (`FLAG_SECURE`).
+- **Android:** a real installable app (Capacitor). The OS shows a blank card for it in Recents; screenshots still work.
 - **iOS:** an installable PWA. The UI is covered the moment the app leaves the screen, so the app switcher shows a blank lock screen.
 - **End-to-end encrypted:** files, thumbnails and album/file names are encrypted on the device (AES-256-GCM) before upload. R2 and the Worker only ever see ciphertext.
 

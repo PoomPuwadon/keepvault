@@ -1,10 +1,10 @@
 import { ChevronLeftIcon, EllipsisIcon, FolderInputIcon, HeartIcon, ImagesIcon, InfoIcon, RotateCcwIcon, ShareIcon, Trash2Icon, Undo2Icon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatBytes } from "../lib/media";
-import { exportFile } from "../lib/platform";
 import { resumeAutoLock, suspendAutoLock } from "../lib/privacy";
 import type { Item, Vault } from "../lib/vault";
 import { askConfirm, Glass, IconButton, Sheet } from "./ui";
+import { ExportSheet } from "./ExportSheet";
 import { ZoomStage } from "./ZoomStage";
 
 interface Props {
@@ -25,7 +25,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
   const [chrome, setChrome] = useState(true);
-  const [panel, setPanel] = useState<null | "menu" | "info" | "move">(null);
+  const [panel, setPanel] = useState<null | "menu" | "info" | "move" | "export">(null);
   const blobRef = useRef<Blob | null>(null);
   const [nat, setNat] = useState({ w: 0, h: 0 });
 
@@ -131,15 +131,6 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
     }
   };
 
-  const doExport = async () => {
-    if (!blobRef.current) return toast("Still decrypting…");
-    try {
-      const { message } = await exportFile(blobRef.current, item.name, item.taken);
-      if (message) toast(message);
-    } catch (e) {
-      toast((e as Error).message);
-    }
-  };
 
   const mediaStyle = rot
     ? { transform: `rotate(${rot}deg)`, ...(sideways ? { width: "100dvh", height: "100vw" } : {}) }
@@ -214,7 +205,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
           </header>
           <footer className="viewer-bottom">
             <Glass clear className="viewer-actions">
-            <IconButton icon={ShareIcon} label="Export" onClick={doExport} disabled={!url} />
+            <IconButton icon={ShareIcon} label="Export" onClick={() => setPanel("export")} />
             {isTrashed || isPending ? (
               <span className="icon-btn-spacer" aria-hidden="true" />
             ) : (
@@ -252,6 +243,18 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
                 ]
               : []),
           ]}
+        />
+      )}
+      {panel === "export" && (
+        <ExportSheet
+          vault={vault}
+          item={item}
+          blob={url ? blobRef.current : null}
+          isCover={vault.index.albums.find((a) => a.id === item.album)?.cover === item.id}
+          isPending={isPending}
+          onMove={() => setPanel("move")}
+          onClose={() => setPanel(null)}
+          toast={toast}
         />
       )}
       {panel === "move" && (
