@@ -11,7 +11,7 @@ import {
   type Keyring,
 } from "./crypto";
 import { cacheClear, cacheDelete, cacheGet, cachePut } from "./idb";
-import { fileReader, takenDate, type ReadAt } from "./dates";
+import { dateFromName, fileReader, takenDate, type ReadAt } from "./dates";
 import { analyze } from "./media";
 import { deleteBlob, deleteRecord, getBlob, listRecords, putBlob, putRecord, uploader, type OutboxRecord } from "./outbox";
 
@@ -78,8 +78,8 @@ export interface Item {
   trashed?: number;
   fav?: boolean;
   rot?: number; // clockwise degrees: 0, 90, 180, 270 (non-destructive)
-  /** Where `taken` came from: the photo's own metadata, or none found (file time kept). */
-  dated?: "meta" | "none";
+  /** Where `taken` came from: the file's metadata, a date in its filename, or neither (file time kept). */
+  dated?: "meta" | "name" | "none";
 }
 
 export interface VaultIndex {
@@ -262,7 +262,9 @@ export class Vault {
   }
 
   /**
-   * Change the index. The change is visible immediately; the returned promise
+   * Change the index. `fn` must only edit the index it's given: it runs once for
+   * the on-screen copy and again for each save attempt.
+   * The change is visible immediately; the returned promise
    * settles once it's saved to R2. Saves run one at a time; if another device
    * wrote in between (412), re-read and re-apply. If saving fails, the change
    * is rolled back and the promise rejects.
@@ -443,7 +445,9 @@ export class Vault {
     }
 
     const mime = file.type || "application/octet-stream";
-    const shot = await takenDate(mime, file.size, fileReader(file));
+    const meta = await takenDate(mime, file.size, fileReader(file));
+    const fromName = meta ? null : dateFromName(file.name);
+    const shot = meta ?? fromName;
     const item: Item = {
       id,
       name: file.name || "untitled",
@@ -451,7 +455,7 @@ export class Vault {
       size: file.size,
       album,
       taken: shot ?? (file.lastModified || Date.now()),
-      dated: shot ? "meta" : "none",
+      dated: meta ? "meta" : fromName ? "name" : "none",
       added: Date.now(),
       chunks,
       thumb: !!info.thumb,
@@ -517,8 +521,23 @@ export class Vault {
    * re-read the real "taken" date and save in batches. Stops quietly on lock.
    */
   async backfillTakenDates(): Promise<number> {
-    const todo = this.index.items.filter((i) => !i.dated && (i.mime.startsWith("image/") || i.mime.startsWith("video/")));
     let fixed = 0;
+    // 1. Free: items with no metadata date but a date in the filename (no download needed).
+    const named = this.index.items
+      .filter((i) => i.dated === "none" && dateFromName(i.name))
+      .map((i) => i.id);
+    if (named.length) {
+      await this.mutate((idx) => {
+        for (const it of idx.items) {
+          if (!named.includes(it.id) || it.dated !== "none") continue;
+          it.taken = dateFromName(it.name)!;
+          it.dated = "name";
+        }
+      });
+      fixed += named.length; // counted here: mutate() may run its function more than once
+    }
+    // 2. Items never checked: read their metadata (decrypting just the chunks that hold it).
+    const todo = this.index.items.filter((i) => !i.dated && (i.mime.startsWith("image/") || i.mime.startsWith("video/")));
     for (let i = 0; i < todo.length; i += 10) {
       const results: [string, number | null][] = [];
       for (const it of todo.slice(i, i + 10)) {
@@ -529,13 +548,14 @@ export class Vault {
         for (const [id, t] of results) {
           const it = idx.items.find((x) => x.id === id);
           if (!it || it.dated) continue;
-          if (t) {
-            it.taken = t;
-            it.dated = "meta";
-            fixed++;
+          const fromName = t ? null : dateFromName(it.name);
+          if (t || fromName) {
+            it.taken = (t ?? fromName)!;
+            it.dated = t ? "meta" : "name";
           } else it.dated = "none";
         }
       });
+      fixed += results.filter(([id, t]) => t || dateFromName(todo.find((x) => x.id === id)!.name)).length;
     }
     return fixed;
   }

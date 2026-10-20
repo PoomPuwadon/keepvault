@@ -86,3 +86,29 @@ async function videoDate(size: number, readAt: ReadAt): Promise<number | null> {
   }
   return null;
 }
+
+/**
+ * A date written into the filename, used when the file itself has none:
+ *   IMG_20190714_183205.jpg, PXL_20210302_102030123.jpg, Screenshot_2023-01-02-10-20-30.png,
+ *   2019-07-14 18.32.05.webp, IMG-20190714-WA0001.jpg (date only), 1690000000000.webp (Unix ms).
+ * Read as local time, like the phone that named it.
+ */
+export function dateFromName(name: string): number | null {
+  const base = name.replace(/\.[^.]+$/, "");
+  // Year, month, day with one consistent separator (or none), then optionally a time.
+  const dt =
+    /(?<!\d)((?:19|20)\d{2})([-_.]?)(0[1-9]|1[0-2])\2(0[1-9]|[12]\d|3[01])(?:[ _T.-]?([01]\d|2[0-3])([-_.:]?)([0-5]\d)\6([0-5]\d))?(?!\d{1,3}(?:\D|$)\d)/.exec(
+      base,
+    );
+  if (dt) {
+    const [, y, , mo, d, h, , mi, s] = dt;
+    const t = new Date(+y, +mo - 1, +d, h ? +h : 12, h ? +mi : 0, h ? +s : 0).getTime();
+    // Reject impossible dates like 2023-02-31 that Date would roll over.
+    const check = new Date(t);
+    if (check.getFullYear() === +y && check.getMonth() === +mo - 1 && check.getDate() === +d && plausible(t)) return t;
+  }
+  // 13-digit Unix milliseconds (common for saved web images).
+  const ms = /(?<!\d)(1\d{12})(?!\d)/.exec(base);
+  if (ms && plausible(+ms[1])) return +ms[1];
+  return null;
+}
