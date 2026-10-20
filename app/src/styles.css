@@ -366,8 +366,8 @@ p {
 }
 .pattern-lines polyline {
   fill: none;
-  stroke: rgba(255, 255, 255, 0.6);
-  stroke-width: 3;
+  stroke: rgba(255, 255, 255, 0.5);
+  stroke-width: 8; /* wide, soft trail like KeepSafe's */
   stroke-linecap: round;
   stroke-linejoin: round;
 }
