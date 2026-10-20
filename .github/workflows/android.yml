@@ -26,7 +26,13 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      # The action's default package list includes the legacy "tools" package, which
+      # current sdkmanager (cmdline-tools 16+) no longer has. Gradle fetches the
+      # platform and build-tools it needs by itself.
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
 
       - run: npm ci
       - run: npm run build
