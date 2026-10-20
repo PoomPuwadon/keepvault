@@ -12,6 +12,7 @@ import {
 } from "./crypto";
 import { cacheClear, cacheDelete, cacheGet, cachePut } from "./idb";
 import { analyze } from "./media";
+import { deleteRecord, getBlob, listRecords, putBlob, putRecord, uploader, type OutboxRecord } from "./outbox";
 
 // R2 layout (everything except the keyring is AES-GCM ciphertext):
 //   v1/keyring.json    wrapped vault key + KDF params, one per unlock method (PIN, pattern)
@@ -25,7 +26,7 @@ const thumbKey = (id: string) => `${P}t/${id}`;
 const chunkKey = (id: string, n: number) => `${P}f/${id}/${n}`;
 
 export const CHUNK_SIZE = 4 * 1024 * 1024;
-const PARALLEL = 3;
+const PARALLEL = 3; // parallel chunk downloads in the viewer
 
 export type LockKind = "pin" | "pattern";
 
@@ -85,6 +86,14 @@ export interface VaultIndex {
 }
 
 export const MAIN_ALBUM = "main";
+
+export interface PendingItem {
+  item: Item;
+  progress: number; // 0..1 uploaded
+  uploaded: boolean; // in R2, waiting for commitOutbox()
+}
+
+const outboxAad = (id: string) => `outbox/${id}`;
 
 function emptyIndex(): VaultIndex {
   return { v: 1, albums: [{ id: MAIN_ALBUM, name: "Main Album", created: Date.now() }], items: [] };
@@ -322,30 +331,56 @@ export class Vault {
     });
   }
 
-  async importFile(file: File, album: string, onProgress?: (fraction: number) => void): Promise<Item> {
+  /**
+   * Encrypt a picked file into the durable outbox (see outbox.ts). Once this
+   * resolves the photo survives closing the app; the uploader sends it to R2
+   * and commitOutbox() adds it to the index.
+   *
+   * The key is captured up front so a file that's mid-encryption still
+   * finishes if the vault auto-locks; otherwise the picked file would be lost.
+   */
+  /** Stage a whole pick, one file at a time, with the key captured once for the batch. */
+  async stageBatch(
+    files: File[],
+    album: string,
+    onProgress: (index: number, fraction: number) => void,
+    onError: (index: number, message: string) => void,
+  ) {
+    const key = this.key;
+    for (let i = 0; i < files.length; i++) {
+      try {
+        await this.stageFile(files[i], album, (f) => onProgress(i, f), key);
+        onProgress(i, 1);
+      } catch (e) {
+        onError(i, (e as Error).message);
+      }
+    }
+  }
+
+  async stageFile(file: File, album: string, onProgress?: (fraction: number) => void, key = this.key): Promise<Item> {
     const id = randomId();
     const chunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const keys: string[] = [];
+    const rec: OutboxRecord = { id, keys, total: 0, meta: new ArrayBuffer(0), ready: false, created: Date.now() };
+    await putRecord(rec);
+
     const info = await analyze(file);
-
-    let done = 0;
-    const report = () => onProgress?.(done / (chunks + 1));
-
     if (info.thumb) {
       const k = thumbKey(id);
-      const enc = await encrypt(this.key, await info.thumb.arrayBuffer(), k);
-      await this.api.put(k, enc);
-      cachePut(k, enc.buffer);
+      const enc = await encrypt(key, await info.thumb.arrayBuffer(), k);
+      keys.push(k);
+      await putRecord({ ...rec, keys: [...keys] }); // so an interrupted stage can be cleaned up
+      await putBlob(k, enc.buffer);
+      cachePut(k, enc.buffer); // the grid can show it right away, before upload
     }
-    done++;
-    report();
-
-    await pool(chunks, PARALLEL, async (n) => {
+    for (let n = 0; n < chunks; n++) {
       const k = chunkKey(id, n);
       const plain = await file.slice(n * CHUNK_SIZE, (n + 1) * CHUNK_SIZE).arrayBuffer();
-      await this.api.put(k, await encrypt(this.key, plain, k));
-      done++;
-      report();
-    });
+      keys.push(k);
+      await putRecord({ ...rec, keys: [...keys] });
+      await putBlob(k, (await encrypt(key, plain, k)).buffer);
+      onProgress?.((n + 1) / chunks);
+    }
 
     const item: Item = {
       id,
@@ -359,10 +394,52 @@ export class Vault {
       thumb: !!info.thumb,
       w: info.w,
       h: info.h,
-      dur: info.dur,
+      dur: Number.isFinite(info.dur) ? info.dur : undefined,
     };
-    await this.mutate((idx) => idx.items.push(item));
+    await putRecord({ ...rec, keys: [...keys], total: keys.length, meta: (await encryptJson(key, item, outboxAad(id))).buffer, ready: true });
+    uploader.changed();
+    uploader.kick();
     return item;
+  }
+
+  /** Photos staged on this device that aren't in the index yet, with upload progress. */
+  async pendingItems(): Promise<PendingItem[]> {
+    const out: PendingItem[] = [];
+    for (const r of await listRecords()) {
+      if (!r.ready) continue;
+      try {
+        const item = await decryptJson<Item>(this.key, r.meta, outboxAad(r.id));
+        out.push({ item, progress: r.total ? 1 - r.keys.length / r.total : 0, uploaded: r.keys.length === 0 });
+      } catch {
+        /* staged under a different vault key (device was reconnected); ignore */
+      }
+    }
+    return out;
+  }
+
+  /** Add every fully uploaded outbox item to the index in one write. */
+  async commitOutbox(): Promise<number> {
+    const done = (await listRecords()).filter((r) => r.ready && r.keys.length === 0);
+    if (!done.length) return 0;
+    const items: Item[] = [];
+    for (const r of done) {
+      try {
+        items.push(await decryptJson<Item>(this.key, r.meta, outboxAad(r.id)));
+      } catch {
+        /* not ours */
+      }
+    }
+    await this.mutate((idx) => {
+      const have = new Set(idx.items.map((i) => i.id));
+      for (const it of items) {
+        if (have.has(it.id)) continue;
+        if (!idx.albums.some((a) => a.id === it.album)) it.album = MAIN_ALBUM;
+        idx.items.push(it);
+      }
+    });
+    for (const r of done) await deleteRecord(r.id);
+    uploader.changed();
+    return items.length;
   }
 
   thumbUrl(item: Item): Promise<string | null> {
@@ -391,7 +468,8 @@ export class Vault {
     let done = 0;
     await pool(item.chunks, PARALLEL, async (n) => {
       const k = chunkKey(item.id, n);
-      const got = await this.api.get(k, signal);
+      const local = await getBlob(k);
+      const got = local ? { data: local } : await this.api.get(k, signal);
       if (!got) throw new Error("A part of this file is missing on the server.");
       parts[n] = await decrypt(this.key, got.data, k);
       done++;

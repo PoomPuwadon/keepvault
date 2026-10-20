@@ -1,6 +1,7 @@
 import { CloudCheckIcon, CloudIcon, CloudUploadIcon, FolderPlusIcon, GlobeIcon, PlusIcon, SettingsIcon } from "lucide-react";
 import { useState } from "react";
 import type { Nav, Upload } from "../App";
+import { uploader } from "../lib/outbox";
 import { isIOS } from "../lib/platform";
 import { albumCover, type Vault } from "../lib/vault";
 import { Thumb } from "./Thumb";
@@ -90,8 +91,8 @@ export function Albums({ vault, go, uploads, onImport }: Props) {
                     ? [
                         {
                           icon: CloudUploadIcon,
-                          label: `Backing up ${pending.length} item${pending.length > 1 ? "s" : ""}`,
-                          value: `${Math.round((pending[0]?.progress ?? 0) * 100)}%`,
+                          label: `${pending.length} item${pending.length > 1 ? "s" : ""} not backed up yet`,
+                          value: uploader.lastError ? "Waiting for connection" : "Uploading…",
                         },
                       ]
                     : []),

@@ -169,8 +169,13 @@ export function AlbumView(props: Props) {
             {pending.length > 0 && (
               <div className="grid">
                 {pending.map((u) => (
-                  <div key={`u${u.id}`} className="cell uploading" aria-label={`${u.name}, uploading`}>
-                    <Thumb vault={vault} item={undefined} previewUrl={u.previewUrl} unsynced />
+                  <div
+                    key={`u${u.id}`}
+                    className="cell uploading"
+                    role="img"
+                    aria-label={`${u.name}, ${u.phase === "encrypting" ? "encrypting" : "not backed up yet"}`}
+                  >
+                    <Thumb vault={vault} item={u.item} previewUrl={u.previewUrl} unsynced />
                     <span className="cell-progress" style={{ width: `${Math.round(u.progress * 100)}%` }} />
                   </div>
                 ))}

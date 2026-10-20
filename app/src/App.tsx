@@ -9,18 +9,23 @@ import { Viewer } from "./components/Viewer";
 import { loadConfig, lockoutRemaining, recordFailedAttempt, resetAttempts, saveConfig, type DeviceConfig } from "./lib/config";
 import { onBackButton, pickMedia } from "./lib/platform";
 import { installPrivacyShield } from "./lib/privacy";
-import { Vault, type LockKind } from "./lib/vault";
+import { Api } from "./lib/api";
+import { uploader } from "./lib/outbox";
+import { Vault, type Item, type LockKind, type PendingItem } from "./lib/vault";
 
 export const TRASH = "__trash__";
 
 export type Nav = { screen: "albums" } | { screen: "album"; album: string } | { screen: "settings" };
 
+/** A photo that isn't in the vault index yet. */
 export interface Upload {
-  id: number;
+  id: string;
   name: string;
   album: string;
-  progress: number;
-  previewUrl?: string;
+  progress: number; // of the current phase
+  phase: "encrypting" | "uploading" | "uploaded";
+  previewUrl?: string; // plaintext preview while encrypting (this session only)
+  item?: Item; // once staged: has an encrypted local thumbnail
   error?: string;
 }
 
@@ -39,6 +44,11 @@ export function App() {
     vaultRef.current = null;
     setVault(null);
   }, []);
+
+  // Uploads run from the encrypted outbox whether or not the vault is unlocked.
+  useEffect(() => {
+    if (cfg) uploader.start(new Api(cfg.apiBase, cfg.token)).catch(() => {});
+  }, [cfg?.apiBase, cfg?.token]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     installPrivacyShield({
@@ -179,10 +189,9 @@ function Unlocked({
   const [nav, setNav] = useState<Nav>({ screen: "albums" });
   const [viewer, setViewer] = useState<{ ids: string[]; index: number } | null>(null);
   const [selection, setSelection] = useState<Set<string> | null>(null);
-  const [uploads, setUploads] = useState<Upload[]>([]);
+  const [staging, setStaging] = useState<Upload[]>([]);
+  const [pending, setPending] = useState<PendingItem[]>([]);
   const [snack, setSnack] = useState<{ id: number; msg: string; undo?: () => void } | null>(null);
-  const queue = useRef<{ file: File; album: string; id: number }[]>([]);
-  const running = useRef(false);
   const nextId = useRef(1);
 
   const toast = useCallback((msg: string, undo?: () => void) => setSnack({ id: Date.now(), msg, undo }), []);
@@ -219,54 +228,77 @@ function Unlocked({
   }, [vault]);
 
   // Revoke plaintext previews when the vault locks/unmounts.
-  const uploadsRef = useRef(uploads);
-  uploadsRef.current = uploads;
-  useEffect(() => () => uploadsRef.current.forEach((u) => u.previewUrl && URL.revokeObjectURL(u.previewUrl)), []);
+  const stagingRef = useRef(staging);
+  stagingRef.current = staging;
+  useEffect(() => () => stagingRef.current.forEach((u) => u.previewUrl && URL.revokeObjectURL(u.previewUrl)), []);
 
-  const pump = async () => {
-    if (running.current) return;
-    running.current = true;
-    while (queue.current.length) {
-      const job = queue.current[0];
-      try {
-        await vault.importFile(job.file, job.album, (p) =>
-          setUploads((u) => u.map((x) => (x.id === job.id ? { ...x, progress: p } : x))),
-        );
-        setUploads((u) =>
-          u.filter((x) => {
-            if (x.id !== job.id) return true;
-            if (x.previewUrl) URL.revokeObjectURL(x.previewUrl);
-            return false;
-          }),
-        );
-      } catch (e) {
-        setUploads((u) => u.map((x) => (x.id === job.id ? { ...x, error: (e as Error).message } : x)));
+  // Mirror the durable outbox, and commit finished uploads into the index.
+  useEffect(() => {
+    let live = true;
+    let committing = false;
+    const sync = async () => {
+      const list = await vault.pendingItems().catch(() => [] as PendingItem[]);
+      if (!live) return;
+      setPending(list);
+      if (list.some((p) => p.uploaded) && !committing) {
+        committing = true;
+        await vault.commitOutbox().catch(() => {});
+        committing = false;
       }
-      queue.current.shift();
-    }
-    running.current = false;
-  };
+    };
+    sync();
+    const unsub = uploader.subscribe(sync);
+    return () => {
+      live = false;
+      unsub();
+    };
+  }, [vault]);
 
   const onImport = async (album: string) => {
     const files = await pickMedia();
     if (!files.length) return;
-    const jobs = files.map((file) => ({ file, album, id: nextId.current++ }));
-    queue.current.push(...jobs);
-    setUploads((u) => [
+    const ids = files.map(() => `s${nextId.current++}`);
+    setStaging((u) => [
       ...u,
-      ...jobs.map((j) => ({
-        id: j.id,
-        name: j.file.name,
+      ...files.map((f, i) => ({
+        id: ids[i],
+        name: f.name,
         album,
         progress: 0,
-        previewUrl: j.file.type.startsWith("image/") ? URL.createObjectURL(j.file) : undefined,
+        phase: "encrypting" as const,
+        previewUrl: f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined,
       })),
     ]);
     if (nav.screen !== "album" || nav.album !== album) go({ screen: "album", album });
-    pump();
+    const done = (id: string) =>
+      setStaging((u) =>
+        u.filter((x) => {
+          if (x.id !== id) return true;
+          if (x.previewUrl) URL.revokeObjectURL(x.previewUrl);
+          return false;
+        }),
+      );
+    await vault.stageBatch(
+      files,
+      album,
+      (i, f) => (f >= 1 ? done(ids[i]) : setStaging((u) => u.map((x) => (x.id === ids[i] ? { ...x, progress: f } : x)))),
+      (i, message) => setStaging((u) => u.map((x) => (x.id === ids[i] ? { ...x, error: message } : x))),
+    );
   };
 
-  const failed = uploads.filter((u) => u.error);
+  // Everything not yet in the index: still encrypting (this session) or in the outbox.
+  const uploads: Upload[] = [
+    ...staging,
+    ...pending.map((p) => ({
+      id: p.item.id,
+      name: p.item.name,
+      album: p.item.album,
+      progress: p.progress,
+      phase: (p.uploaded ? "uploaded" : "uploading") as Upload["phase"],
+      item: p.item,
+    })),
+  ];
+  const failed = staging.filter((u) => u.error);
 
   return (
     <div className="app-enter">
@@ -293,7 +325,7 @@ function Unlocked({
         <Snackbar
           message={`${failed.length} item${failed.length > 1 ? "s" : ""} couldn't be added: ${failed[0].error}`}
           action="Dismiss"
-          onDone={() => setUploads((u) => u.filter((x) => !x.error))}
+          onDone={() => setStaging((u) => u.filter((x) => !x.error))}
         />
       )}
       {snack && (

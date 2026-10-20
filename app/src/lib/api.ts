@@ -15,6 +15,24 @@ export class PreconditionFailed extends ApiError {
   }
 }
 
+/**
+ * A stalled connection (flaky mobile data, captive portal) must fail rather than
+ * hang: the uploader retries on failure, but waits forever on a hung request.
+ */
+function timeoutSignal(ms: number, outer?: AbortSignal): AbortSignal {
+  // Hand-rolled so it also works before iOS 17.4 (no AbortSignal.any there).
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new DOMException("The request timed out.", "TimeoutError")), ms);
+  ac.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  if (outer) {
+    if (outer.aborted) ac.abort(outer.reason);
+    else outer.addEventListener("abort", () => ac.abort(outer.reason), { once: true });
+  }
+  return ac.signal;
+}
+const SHORT = 20_000; // small requests
+const TRANSFER = 120_000; // a 4 MB chunk on a slow connection
+
 export class Api {
   private base: string;
 
@@ -46,13 +64,17 @@ export class Api {
   }
 
   async health(): Promise<boolean> {
-    const res = await fetch(this.url("health"));
+    const res = await fetch(this.url("health"), { signal: timeoutSignal(SHORT) });
     return res.ok;
   }
 
   /** Returns null when the object doesn't exist. */
   async get(key: string, signal?: AbortSignal): Promise<{ data: ArrayBuffer; etag: string } | null> {
-    const res = await fetch(this.url(`obj/${key}`), { headers: this.headers(), signal, cache: "no-store" });
+    const res = await fetch(this.url(`obj/${key}`), {
+      headers: this.headers(),
+      signal: timeoutSignal(TRANSFER, signal),
+      cache: "no-store",
+    });
     if (res.status === 404) return null;
     if (!res.ok) await this.fail(res);
     return { data: await res.arrayBuffer(), etag: res.headers.get("ETag") ?? "" };
@@ -66,7 +88,12 @@ export class Api {
     const h: Record<string, string> = { "Content-Type": "application/octet-stream" };
     if (opts.ifMatch) h["If-Match"] = opts.ifMatch;
     if (opts.createOnly) h["If-None-Match"] = "*";
-    const res = await fetch(this.url(`obj/${key}`), { method: "PUT", headers: this.headers(h), body: data });
+    const res = await fetch(this.url(`obj/${key}`), {
+      method: "PUT",
+      headers: this.headers(h),
+      body: data,
+      signal: timeoutSignal(TRANSFER),
+    });
     if (!res.ok) await this.fail(res);
     return res.headers.get("ETag") ?? ((await res.json()) as { etag: string }).etag;
   }
@@ -77,13 +104,14 @@ export class Api {
         method: "POST",
         headers: this.headers({ "Content-Type": "application/json" }),
         body: JSON.stringify({ keys: keys.slice(i, i + 1000) }),
+        signal: timeoutSignal(SHORT),
       });
       if (!res.ok) await this.fail(res);
     }
   }
 
   async usage(): Promise<{ objects: number; bytes: number }> {
-    const res = await fetch(this.url("usage"), { headers: this.headers() });
+    const res = await fetch(this.url("usage"), { headers: this.headers(), signal: timeoutSignal(SHORT) });
     if (!res.ok) await this.fail(res);
     return res.json();
   }

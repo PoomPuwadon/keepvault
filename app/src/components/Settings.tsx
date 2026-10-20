@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { TRASH, type Nav } from "../App";
 import { clearConfig, saveConfig, type DeviceConfig } from "../lib/config";
 import { formatBytes } from "../lib/media";
+import { clearOutbox, listRecords } from "../lib/outbox";
 import { isIOS, isNative, isStandalonePWA } from "../lib/platform";
 import { Vault, type LockKind } from "../lib/vault";
 import { LockScreen } from "./LockScreen";
@@ -161,12 +162,17 @@ export function Settings({ vault, cfg, setCfg, go, lock, toast }: Props) {
             label="Disconnect this device"
             danger
             onClick={async () => {
+              const waiting = (await listRecords()).filter((r) => r.ready).length;
               const ok = await askConfirm(
                 "Disconnect this device?",
-                "Your files stay safe in R2. To reconnect you'll need the server URL, the token and your PIN or pattern.",
+                (waiting
+                  ? `${waiting} item${waiting > 1 ? "s" : ""} on this device ${waiting > 1 ? "aren't" : "isn't"} backed up yet and will be lost. `
+                  : "Your files stay safe in R2. ") +
+                  "To reconnect you'll need the server URL, the token and your PIN or pattern.",
                 "Disconnect",
               );
               if (!ok) return;
+              await clearOutbox();
               await Vault.clearLocalCache();
               clearConfig();
               location.reload();
