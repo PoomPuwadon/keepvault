@@ -1,4 +1,4 @@
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { resumeAutoLock, suspendAutoLock } from "./privacy";
 
 export const isNative = Capacitor.isNativePlatform();
@@ -33,17 +33,33 @@ export function pickMedia(): Promise<File[]> {
   });
 }
 
-/** Hand a decrypted file back to the OS (save to Photos/Files, share). */
-export async function exportFile(blob: Blob, name: string): Promise<void> {
+export interface ExportResult {
+  /** What happened, for a confirmation toast. Null when the person cancelled. */
+  message: string | null;
+}
+
+interface GalleryPlugin {
+  save(opts: { path: string; name: string; mime: string; taken?: number }): Promise<{ uri: string; folder: string }>;
+}
+const Gallery = registerPlugin<GalleryPlugin>("Gallery");
+
+/**
+ * Export a decrypted file out of the vault:
+ *   Android app  → saved straight into the gallery (Pictures/ or Movies/KeepVault)
+ *   iPhone       → the share sheet: a web app's only way into Photos ("Save Image")
+ *   PC / other   → a normal download
+ */
+export async function exportFile(blob: Blob, name: string, taken?: number): Promise<ExportResult> {
   suspendAutoLock(5 * 60 * 1000);
   try {
-    await exportFileInner(blob, name);
+    return await exportFileInner(blob, name, taken);
   } finally {
     setTimeout(resumeAutoLock, 1500);
   }
 }
 
-async function exportFileInner(blob: Blob, name: string): Promise<void> {
+async function exportFileInner(blob: Blob, name: string, taken?: number): Promise<ExportResult> {
+  const mime = blob.type || "application/octet-stream";
   if (isNative) {
     const [{ Filesystem, Directory }, { Share }] = await Promise.all([
       import("@capacitor/filesystem"),
@@ -56,30 +72,47 @@ async function exportFileInner(blob: Blob, name: string): Promise<void> {
       directory: Directory.Cache,
       recursive: true,
     });
+    const cleanup = () => Filesystem.deleteFile({ path, directory: Directory.Cache }).catch(() => {});
     try {
-      await Share.share({ files: [written.uri], dialogTitle: "Save or share" });
-    } finally {
-      // The share target has its own copy by now; don't leave plaintext in the cache.
-      setTimeout(() => Filesystem.deleteFile({ path, directory: Directory.Cache }).catch(() => {}), 60_000);
+      const saved = await Gallery.save({ path: written.uri, name, mime, taken });
+      await cleanup(); // the gallery has its own copy; no plaintext left in the cache
+      return { message: `Saved to ${saved.folder}` };
+    } catch (e) {
+      if ((e as { code?: string }).code !== "UNSUPPORTED") {
+        await cleanup();
+        throw e;
+      }
+      // Android 9 and older: hand it over through the share sheet instead.
+      try {
+        await Share.share({ files: [written.uri], dialogTitle: "Save to…" });
+        return { message: null };
+      } finally {
+        setTimeout(cleanup, 60_000);
+      }
     }
-    return;
   }
 
-  const file = new File([blob], name, { type: blob.type });
-  if (navigator.canShare?.({ files: [file] })) {
-    try {
-      await navigator.share({ files: [file] });
-      return;
-    } catch (e) {
-      if ((e as Error).name === "AbortError") return;
+  if (isIOS) {
+    const file = new File([blob], name, { type: mime });
+    if (navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] });
+      } catch (e) {
+        if ((e as Error).name !== "AbortError") throw e;
+      }
+      return { message: null };
     }
   }
+
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
   a.download = name;
+  document.body.appendChild(a);
   a.click();
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  return { message: `Downloaded ${name}` };
 }
 
 function blobToBase64(blob: Blob): Promise<string> {

@@ -134,7 +134,8 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
   const doExport = async () => {
     if (!blobRef.current) return toast("Still decrypting…");
     try {
-      await exportFile(blobRef.current, item.name);
+      const { message } = await exportFile(blobRef.current, item.name, item.taken);
+      if (message) toast(message);
     } catch (e) {
       toast((e as Error).message);
     }
