@@ -168,16 +168,22 @@ export function AlbumView(props: Props) {
           <div ref={drag.gridRef} className="grid-wrap">
             {pending.length > 0 && (
               <div className="grid">
-                {pending.map((u) => (
-                  <div
+                {pending.map((u, i) => (
+                  <button
+                    type="button"
                     key={`u${u.id}`}
                     className="cell uploading"
-                    role="img"
                     aria-label={`${u.name}, ${u.phase === "encrypting" ? "encrypting" : "not backed up yet"}`}
+                    onClick={() => {
+                      if (!u.item) return toast("Still encrypting. It opens in a moment.");
+                      // Pending photos first, then the album, so swiping moves through both.
+                      const staged = pending.filter((p) => p.item);
+                      openViewer([...staged.map((p) => p.id), ...ids], staged.findIndex((p) => p.id === u.id));
+                    }}
                   >
                     <Thumb vault={vault} item={u.item} previewUrl={u.previewUrl} unsynced />
                     <span className="cell-progress" style={{ width: `${Math.round(u.progress * 100)}%` }} />
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
@@ -203,7 +209,10 @@ export function AlbumView(props: Props) {
                             setPickCover(false);
                             run(() => vault.setCover(album, it.id)).then(() => toast("Cover updated"));
                           } else if (selection) toggle(it.id);
-                          else openViewer(ids, index);
+                          else {
+                            const staged = pending.filter((p) => p.item).map((p) => p.id);
+                            openViewer([...staged, ...ids], staged.length + index);
+                          }
                         }}
                       >
                         <Thumb vault={vault} item={it} showFav />

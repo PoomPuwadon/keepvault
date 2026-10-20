@@ -319,7 +319,16 @@ function Unlocked({
       )}
       {nav.screen === "settings" && <Settings vault={vault} cfg={cfg} setCfg={setCfg} go={go} lock={lock} toast={toast} />}
 
-      {viewer && <Viewer vault={vault} ids={viewer.ids} start={viewer.index} onClose={() => setViewer(null)} toast={toast} />}
+      {viewer && (
+        <Viewer
+          vault={vault}
+          ids={viewer.ids}
+          start={viewer.index}
+          onClose={() => setViewer(null)}
+          toast={toast}
+          pendingItems={pending.map((p) => p.item)}
+        />
+      )}
 
       {failed.length > 0 && !snack && (
         <Snackbar

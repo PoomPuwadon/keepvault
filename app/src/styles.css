@@ -987,10 +987,12 @@ p {
   place-items: center;
   overflow: hidden;
 }
+/* A full-screen box with object-fit: contain always shows the whole photo. (max-height:
+   100% doesn't resolve inside the grid, so large photos used to overflow, i.e. "zoom in".) */
 .viewer-stage img,
 .viewer-stage video {
-  max-width: 100%;
-  max-height: 100%;
+  width: 100vw;
+  height: 100dvh;
   object-fit: contain;
   transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
 }

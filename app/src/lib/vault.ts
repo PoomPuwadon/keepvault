@@ -12,7 +12,7 @@ import {
 } from "./crypto";
 import { cacheClear, cacheDelete, cacheGet, cachePut } from "./idb";
 import { analyze } from "./media";
-import { deleteRecord, getBlob, listRecords, putBlob, putRecord, uploader, type OutboxRecord } from "./outbox";
+import { deleteBlob, deleteRecord, getBlob, listRecords, putBlob, putRecord, uploader, type OutboxRecord } from "./outbox";
 
 // R2 layout (everything except the keyring is AES-GCM ciphertext):
 //   v1/keyring.json    wrapped vault key + KDF params, one per unlock method (PIN, pattern)
@@ -415,6 +415,19 @@ export class Vault {
       }
     }
     return out;
+  }
+
+  /** Drop a photo that isn't backed up yet: removes it from the outbox (and R2, if partly sent). */
+  async cancelPending(id: string) {
+    const rec = (await listRecords()).find((r) => r.id === id);
+    if (!rec) return;
+    await deleteRecord(id);
+    for (const k of rec.keys) await deleteBlob(k);
+    const sent: string[] = [thumbKey(id)];
+    for (let n = 0; n < (rec.total || 1); n++) sent.push(chunkKey(id, n));
+    this.api.delete(sent).catch(() => {}); // anything already uploaded; best effort
+    cacheDelete(thumbKey(id));
+    uploader.changed();
   }
 
   /** Add every fully uploaded outbox item to the index in one write. */

@@ -52,7 +52,7 @@ function run<T>(store: "records" | "blobs", mode: IDBTransactionMode, fn: (s: ID
 
 export const putBlob = (key: string, data: ArrayBuffer) => run("blobs", "readwrite", (s) => s.put(data, key));
 export const getBlob = (key: string) => run<ArrayBuffer | undefined>("blobs", "readonly", (s) => s.get(key));
-const deleteBlob = (key: string) => run("blobs", "readwrite", (s) => s.delete(key));
+export const deleteBlob = (key: string) => run("blobs", "readwrite", (s) => s.delete(key));
 export const putRecord = (r: OutboxRecord) => run("records", "readwrite", (s) => s.put(r));
 export const listRecords = () => run<OutboxRecord[]>("records", "readonly", (s) => s.getAll());
 export const deleteRecord = (id: string) => run("records", "readwrite", (s) => s.delete(id));

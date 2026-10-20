@@ -3,10 +3,12 @@ import { useEffect, useRef, useState } from "react";
 import { formatBytes } from "../lib/media";
 import { exportFile } from "../lib/platform";
 import { resumeAutoLock, suspendAutoLock } from "../lib/privacy";
-import type { Vault } from "../lib/vault";
-import { Glass, IconButton, Sheet } from "./ui";
+import type { Item, Vault } from "../lib/vault";
+import { askConfirm, Glass, IconButton, Sheet } from "./ui";
 
 interface Props {
+  /** Photos staged on this device but not in the index yet (they open from local ciphertext). */
+  pendingItems?: Item[];
   vault: Vault;
   ids: string[];
   start: number;
@@ -14,7 +16,7 @@ interface Props {
   toast: (msg: string, undo?: () => void) => void;
 }
 
-export function Viewer({ vault, ids: initialIds, start, onClose, toast }: Props) {
+export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingItems }: Props) {
   const [ids, setIds] = useState(initialIds);
   const [index, setIndex] = useState(start);
   const [url, setUrl] = useState<string | null>(null);
@@ -26,7 +28,9 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast }: Props)
   const blobRef = useRef<Blob | null>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
 
-  const item = vault.index.items.find((i) => i.id === ids[index]);
+  const indexed = vault.index.items.find((i) => i.id === ids[index]);
+  const item = indexed ?? pendingItems?.find((i) => i.id === ids[index]);
+  const isPending = !indexed && !!item;
 
   useEffect(() => {
     if (!item) return;
@@ -101,6 +105,17 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast }: Props)
   const doDelete = async () => {
     const id = item.id;
     try {
+      if (isPending) {
+        const ok = await askConfirm(
+          "Remove this item?",
+          "It isn't backed up yet, so this removes it from KeepVault completely. The original on your phone isn't affected.",
+          "Remove",
+        );
+        if (!ok) return;
+        await vault.cancelPending(id);
+        toast("Removed");
+        return removeCurrent();
+      }
       if (isTrashed) {
         await vault.restore([id]);
         toast("Restored");
@@ -124,7 +139,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast }: Props)
   };
 
   const mediaStyle = rot
-    ? { transform: `rotate(${rot}deg)`, ...(sideways ? { maxWidth: "100dvh", maxHeight: "100vw" } : {}) }
+    ? { transform: `rotate(${rot}deg)`, ...(sideways ? { width: "100dvh", height: "100vw" } : {}) }
     : undefined;
 
   return (
@@ -176,7 +191,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast }: Props)
             </Glass>
             <span className="spacer" />
             <Glass clear>
-            {(isImage || isVideo) && !isTrashed && (
+            {(isImage || isVideo) && !isTrashed && !isPending && (
               <IconButton
                 icon={RotateCcwIcon}
                 label="Rotate"
@@ -189,7 +204,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast }: Props)
           <footer className="viewer-bottom">
             <Glass clear className="viewer-actions">
             <IconButton icon={ShareIcon} label="Export" onClick={doExport} disabled={!url} />
-            {isTrashed ? (
+            {isTrashed || isPending ? (
               <span className="icon-btn-spacer" aria-hidden="true" />
             ) : (
               <IconButton
@@ -212,7 +227,7 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast }: Props)
           onClose={() => setPanel(null)}
           items={[
             { icon: InfoIcon, label: "Details", onSelect: () => setPanel("info") },
-            ...(!isTrashed
+            ...(!isTrashed && !isPending
               ? [
                   { icon: FolderInputIcon, label: "Move to album", onSelect: () => setPanel("move") },
                   {
