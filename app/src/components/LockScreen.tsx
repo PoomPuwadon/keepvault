@@ -206,7 +206,8 @@ function PatternGrid({
 
   const hit = (x: number, y: number) => {
     const cs = centers();
-    const radius = Math.abs(cs[1].x - cs[0].x) * 0.38;
+    // Forgiving targets, but not so big that passing near a dot on a diagonal catches it.
+    const radius = Math.abs(cs[1].x - cs[0].x) * 0.42;
     const i = cs.findIndex((c) => Math.hypot(c.x - x, c.y - y) < radius);
     if (i >= 0) add(i);
   };

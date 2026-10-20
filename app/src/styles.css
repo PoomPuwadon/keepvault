@@ -257,8 +257,9 @@ p {
   flex-direction: column;
   background: var(--bg);
   overflow: hidden;
-  /* Grid geometry unchanged: cells are 25.6% of the width, capped by height. */
-  --cell: min(25.6vw, 11.5dvh, 120px);
+  /* KeepSafe geometry: dots 25.6% of the screen width apart, so the grid spans the
+     same width as the reference. Only very short/wide screens cap it by height. */
+  --cell: min(25.6vw, 15dvh, 160px);
 }
 .lock-top {
   position: relative;
@@ -326,14 +327,15 @@ p {
 .lock-pad {
   position: relative;
   flex: 1;
-  --row1: 26.25%; /* same row positions as before */
   touch-action: none;
 }
+/* Anchored to the whole screen like the reference: the middle row's centre sits at
+   67.25% of the screen height (the pad starts at 40%). */
 .pattern,
 .pin-grid {
   position: absolute;
   left: 50%;
-  top: calc(var(--row1) - var(--cell) / 2);
+  top: calc(27.25dvh - var(--cell) * 1.5);
   transform: translateX(-50%);
   display: grid;
   grid-template-columns: repeat(3, var(--cell));
