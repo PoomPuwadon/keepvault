@@ -107,6 +107,10 @@ const td = new TextDecoder();
 
 export class Vault {
   index: VaultIndex = emptyIndex();
+  private confirmed: VaultIndex = emptyIndex();
+  private pending: { fn: (idx: VaultIndex) => void; resolve: () => void; reject: (e: unknown) => void }[] = [];
+  private saving = false;
+  private refreshAfterSave = false;
   private etag = "";
   private listeners = new Set<() => void>();
   private thumbUrls = new Map<string, Promise<string | null>>();
@@ -149,7 +153,7 @@ export class Vault {
       throw e;
     }
     const vault = new Vault(api, key, token);
-    vault.etag = await api.put(INDEX, await encryptJson(key, vault.index, INDEX));
+    vault.etag = await api.put(INDEX, await encryptJson(key, vault.confirmed, INDEX));
     return { vault, keys };
   }
 
@@ -224,37 +228,90 @@ export class Vault {
     for (const fn of this.listeners) fn();
   }
 
-  async refresh() {
-    const got = await this.api.get(INDEX);
-    if (!got) {
-      this.index = emptyIndex();
-      this.etag = await this.api.put(INDEX, await encryptJson(this.key, this.index, INDEX), { createOnly: true });
-    } else {
-      this.index = await decryptJson<VaultIndex>(this.key, got.data, INDEX);
-      this.etag = got.etag;
-    }
+  /**
+   * The index is optimistic: `confirmed` is what R2 has, and `index` (what the
+   * UI reads) is confirmed + the changes still being saved. Edits show up
+   * instantly instead of after an encrypt-and-upload round trip.
+   */
+  private recompute() {
+    const view = structuredClone(this.confirmed);
+    for (const p of this.pending) p.fn(view);
+    this.index = view;
     this.emit();
   }
 
-  /**
-   * Apply a change to the index with optimistic concurrency: if another device
-   * wrote in between, re-read and re-apply.
-   */
-  async mutate(fn: (idx: VaultIndex) => void) {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const next = structuredClone(this.index);
-      fn(next);
-      try {
-        this.etag = await this.api.put(INDEX, await encryptJson(this.key, next, INDEX), { ifMatch: this.etag });
-        this.index = next;
-        this.emit();
-        return;
-      } catch (e) {
-        if (!(e instanceof PreconditionFailed)) throw e;
-        await this.refresh();
-      }
+  private async loadConfirmed() {
+    const got = await this.api.get(INDEX);
+    if (!got) {
+      this.confirmed = emptyIndex();
+      this.etag = await this.api.put(INDEX, await encryptJson(this.key, this.confirmed, INDEX), { createOnly: true });
+    } else {
+      this.confirmed = await decryptJson<VaultIndex>(this.key, got.data, INDEX);
+      this.etag = got.etag;
     }
-    throw new Error("The vault is busy on another device. Try again.");
+  }
+
+  async refresh() {
+    // A save in flight will land a newer index than the one we'd fetch; refresh after it.
+    if (this.saving) {
+      this.refreshAfterSave = true;
+      return;
+    }
+    await this.loadConfirmed();
+    this.recompute();
+  }
+
+  /**
+   * Change the index. The change is visible immediately; the returned promise
+   * settles once it's saved to R2. Saves run one at a time; if another device
+   * wrote in between (412), re-read and re-apply. If saving fails, the change
+   * is rolled back and the promise rejects.
+   */
+  mutate(fn: (idx: VaultIndex) => void): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.pending.push({ fn, resolve, reject });
+      this.recompute();
+      void this.flush();
+    });
+  }
+
+  private async flush() {
+    if (this.saving) return;
+    this.saving = true;
+    // Captured so a change made just before auto-lock still gets saved.
+    const key = this.key;
+    try {
+      while (this.pending.length) {
+        const job = this.pending[0];
+        for (let attempt = 1; ; attempt++) {
+          const next = structuredClone(this.confirmed);
+          job.fn(next);
+          try {
+            this.etag = await this.api.put(INDEX, await encryptJson(key, next, INDEX), { ifMatch: this.etag });
+            this.confirmed = next;
+            this.pending.shift();
+            job.resolve();
+            break;
+          } catch (e) {
+            if (e instanceof PreconditionFailed && attempt < 5) {
+              await this.loadConfirmed();
+              continue;
+            }
+            this.pending.shift();
+            this.recompute(); // roll back the optimistic change
+            job.reject(e instanceof PreconditionFailed ? new Error("The vault is busy on another device. Try again.") : e);
+            break;
+          }
+        }
+      }
+    } finally {
+      this.saving = false;
+      this.recompute();
+    }
+    if (this.refreshAfterSave) {
+      this.refreshAfterSave = false;
+      await this.refresh().catch(() => {});
+    }
   }
 
   // --- albums ---------------------------------------------------------------
