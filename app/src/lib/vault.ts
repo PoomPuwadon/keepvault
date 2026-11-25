@@ -12,6 +12,7 @@ import {
 } from "./crypto";
 import { cacheClear, cacheDelete, cacheGet, cachePut } from "./idb";
 import { dateFromName, fileReader, takenDate, type ReadAt } from "./dates";
+import { clearFileCache, dropFile, getCachedChunk, putCachedChunk, touchFile } from "./filecache";
 import { analyze } from "./media";
 import { deleteBlob, deleteRecord, getBlob, listRecords, putBlob, putRecord, uploader, type OutboxRecord } from "./outbox";
 
@@ -28,6 +29,8 @@ const chunkKey = (id: string, n: number) => `${P}f/${id}/${n}`;
 
 export const CHUNK_SIZE = 4 * 1024 * 1024;
 const PARALLEL = 3; // parallel chunk downloads in the viewer
+const RECENT_FILES = 6; // decrypted files kept in memory for instant back-and-forth
+const PREFETCH_MAX = 40 * 1024 * 1024; // don't prefetch big videos
 
 export type LockKind = "pin" | "pattern";
 
@@ -114,6 +117,7 @@ export class Vault {
   private etag = "";
   private listeners = new Set<() => void>();
   private thumbUrls = new Map<string, Promise<string | null>>();
+  private recent = new Map<string, { promise: Promise<Blob>; progress: number; listeners: Set<(f: number) => void> }>();
   version = 0;
 
   private constructor(
@@ -205,6 +209,7 @@ export class Vault {
   lock() {
     for (const p of this.thumbUrls.values()) p.then((u) => u && URL.revokeObjectURL(u));
     this.thumbUrls.clear();
+    this.recent.clear(); // decrypted files in memory
     this.listeners.clear();
     // Drop the reference; GC takes care of the CryptoKey.
     (this as unknown as { key: CryptoKey | null }).key = null;
@@ -619,18 +624,64 @@ export class Vault {
     return p;
   }
 
-  async fileBlob(item: Item, onProgress?: (fraction: number) => void, signal?: AbortSignal): Promise<Blob> {
+  /**
+   * The decrypted file. Fast paths first: recently opened files are kept in
+   * memory (cleared on lock), and every opened file's encrypted chunks are kept
+   * on the device (filecache.ts), so reopening never waits for the network.
+   * The work isn't tied to one caller, so a prefetch and the viewer share it
+   * and switching photos doesn't throw away a half-finished download.
+   */
+  fileBlob(item: Item, onProgress?: (fraction: number) => void, signal?: AbortSignal): Promise<Blob> {
+    let job = this.recent.get(item.id);
+    if (job) {
+      this.recent.delete(item.id); // re-insert = most recently used
+      this.recent.set(item.id, job);
+    } else {
+      job = { listeners: new Set(), progress: 0, promise: Promise.resolve(new Blob()) };
+      const j = job;
+      j.promise = this.loadFile(item, (f) => {
+        j.progress = f;
+        j.listeners.forEach((l) => l(f));
+      });
+      j.promise.catch(() => this.recent.get(item.id) === j && this.recent.delete(item.id));
+      this.recent.set(item.id, j);
+      // Keep only a handful of decrypted files in memory.
+      while (this.recent.size > RECENT_FILES) this.recent.delete(this.recent.keys().next().value!);
+    }
+    if (onProgress) {
+      const l = onProgress;
+      onProgress(job.progress);
+      job.listeners.add(l);
+      job.promise.finally(() => job!.listeners.delete(l));
+      signal?.addEventListener("abort", () => job!.listeners.delete(l), { once: true });
+    }
+    return job.promise;
+  }
+
+  /** Warm the next/previous photo while one is on screen. */
+  prefetch(item: Item | undefined) {
+    if (!item || item.size > PREFETCH_MAX || this.recent.has(item.id)) return;
+    this.fileBlob(item).catch(() => {});
+  }
+
+  private async loadFile(item: Item, onProgress: (fraction: number) => void): Promise<Blob> {
+    const key = this.key;
     const parts: ArrayBuffer[] = new Array(item.chunks);
     let done = 0;
     await pool(item.chunks, PARALLEL, async (n) => {
       const k = chunkKey(item.id, n);
-      const local = await getBlob(k);
-      const got = local ? { data: local } : await this.api.get(k, signal);
-      if (!got) throw new Error("A part of this file is missing on the server.");
-      parts[n] = await decrypt(this.key, got.data, k);
+      let enc = (await getBlob(k)) ?? (await getCachedChunk(k));
+      if (!enc) {
+        const got = await this.api.get(k);
+        if (!got) throw new Error("A part of this file is missing on the server.");
+        enc = got.data;
+        void putCachedChunk(k, enc); // ciphertext only
+      }
+      parts[n] = await decrypt(key, enc, k);
       done++;
-      onProgress?.(done / item.chunks);
+      onProgress(done / item.chunks);
     });
+    void touchFile(item.id, item.size, item.chunks);
     return new Blob(parts, { type: item.mime });
   }
 
@@ -668,6 +719,8 @@ export class Vault {
         keys.push(thumbKey(it.id));
         cacheDelete(thumbKey(it.id));
       }
+      void dropFile(it.id, it.chunks);
+      this.recent.delete(it.id);
       this.thumbUrls.get(it.id)?.then((u) => u && URL.revokeObjectURL(u));
       this.thumbUrls.delete(it.id);
     }
@@ -681,8 +734,9 @@ export class Vault {
     if (old.length) await this.deleteForever(old);
   }
 
-  static clearLocalCache() {
-    return cacheClear();
+  static async clearLocalCache() {
+    await cacheClear();
+    await clearFileCache();
   }
 }
 

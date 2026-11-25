@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { TRASH, type Nav } from "../App";
 import { clearConfig, saveConfig, type DeviceConfig } from "../lib/config";
 import { formatBytes } from "../lib/media";
+import { fileCacheSize } from "../lib/filecache";
 import { clearOutbox, listRecords } from "../lib/outbox";
 import { isIOS, isNative, isStandalonePWA } from "../lib/platform";
 import { Vault, type LockKind } from "../lib/vault";
@@ -28,6 +29,10 @@ const NOUN: Record<LockKind, string> = { pin: "PIN", pattern: "pattern" };
 
 export function Settings({ vault, cfg, setCfg, go, lock, toast }: Props) {
   const [usage, setUsage] = useState("…");
+  const [cached, setCached] = useState<{ files: number; bytes: number } | null>(null);
+  useEffect(() => {
+    fileCacheSize().then(setCached);
+  }, []);
   const [panel, setPanel] = useState<null | "autolock" | "method">(null);
   const [editing, setEditing] = useState<null | { kind: LockKind; first?: string }>(null);
   const [msg, setMsg] = useState("");
@@ -151,10 +156,13 @@ export function Settings({ vault, cfg, setCfg, go, lock, toast }: Props) {
         <ul className="list">
           <Row
             icon={ImageOffIcon}
-            label="Clear thumbnail cache"
+            label="Clear photos saved on this device"
+            hint="Viewed photos are kept here, encrypted, so they open instantly (up to 1 GB)"
+            value={cached ? `${cached.files} · ${formatBytes(cached.bytes)}` : undefined}
             onClick={async () => {
               await Vault.clearLocalCache();
-              toast("Thumbnail cache cleared");
+              setCached({ files: 0, bytes: 0 });
+              toast("Cleared. Photos will download again when opened.");
             }}
           />
           <Row

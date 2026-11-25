@@ -50,6 +50,14 @@ export function Viewer({ vault, ids: initialIds, start, onClose, toast, pendingI
         blobRef.current = blob;
         objectUrl = URL.createObjectURL(blob);
         setUrl(objectUrl);
+        // Warm the neighbours so swiping is instant.
+        const at = ids.indexOf(item.id);
+        const near = (d: number) => {
+          const id = ids[at + d];
+          return vault.index.items.find((i) => i.id === id) ?? pendingItems?.find((i) => i.id === id);
+        };
+        vault.prefetch(near(1));
+        vault.prefetch(near(-1));
       })
       .catch((e) => !ac.signal.aborted && setError((e as Error).message));
     return () => {
