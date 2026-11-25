@@ -12,7 +12,7 @@ import {
 } from "./crypto";
 import { cacheClear, cacheDelete, cacheGet, cachePut } from "./idb";
 import { dateFromName, fileReader, takenDate, type ReadAt } from "./dates";
-import { clearFileCache, dropFile, getCachedChunk, putCachedChunk, touchFile } from "./filecache";
+import { clearFileCache, dropFile, getCachedChunk, keepAll, offliner, putCachedChunk, touchFile } from "./filecache";
 import { analyze } from "./media";
 import { deleteBlob, deleteRecord, getBlob, listRecords, putBlob, putRecord, uploader, type OutboxRecord } from "./outbox";
 
@@ -468,7 +468,14 @@ export class Vault {
       h: info.h,
       dur: Number.isFinite(info.dur) ? info.dur : undefined,
     };
-    await putRecord({ ...rec, keys: [...keys], total: keys.length, meta: (await encryptJson(key, item, outboxAad(id))).buffer, ready: true });
+    await putRecord({
+      ...rec,
+      keys: [...keys],
+      total: keys.length,
+      hasThumb: !!info.thumb,
+      meta: (await encryptJson(key, item, outboxAad(id))).buffer,
+      ready: true,
+    });
     uploader.changed();
     uploader.kick();
     return item;
@@ -746,6 +753,15 @@ async function pool(count: number, width: number, fn: (i: number) => Promise<voi
     while (next < count) await fn(next++);
   });
   await Promise.all(workers);
+}
+
+/** Keep the "Cache all photos" copy up to date with the vault (no-op when that's off). */
+export function syncOffline(vault: Vault) {
+  if (!keepAll()) return;
+  const files = vault.index.items
+    .filter((i) => !i.trashed)
+    .map((i) => ({ id: i.id, size: i.size, chunks: i.chunks, thumb: i.thumb }));
+  void offliner.sync(vault.api, files);
 }
 
 // --- queries shared by the UI ----------------------------------------------

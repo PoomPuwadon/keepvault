@@ -8,6 +8,8 @@
 // (Vault.commitOutbox).
 
 import type { Api } from "./api";
+import { markCached, putCachedChunk } from "./filecache";
+import { cachePut } from "./idb";
 
 export interface OutboxRecord {
   id: string;
@@ -18,6 +20,9 @@ export interface OutboxRecord {
   meta: ArrayBuffer;
   /** false while still encrypting; such records are discarded on the next launch. */
   ready: boolean;
+  hasThumb?: boolean;
+  /** Bytes of chunk ciphertext copied into the file cache as they upload. */
+  cachedBytes?: number;
   created: number;
 }
 
@@ -127,12 +132,21 @@ class Uploader {
           while (rec.keys.length) {
             const key = rec.keys[0];
             const blob = await getBlob(key);
-            if (blob) await this.api.put(key, new Uint8Array(blob));
+            if (blob) {
+              await this.api.put(key, new Uint8Array(blob));
+              // Keep the uploaded ciphertext so this photo opens instantly on this device.
+              if (key.startsWith("v1/f/")) {
+                await putCachedChunk(key, blob);
+                rec.cachedBytes = (rec.cachedBytes ?? 0) + blob.byteLength;
+              } else if (key.startsWith("v1/t/")) await cachePut(key, blob);
+            }
             await deleteBlob(key);
             rec.keys.shift();
             await putRecord(rec);
             this.emit();
           }
+          const chunks = rec.total - (rec.hasThumb ? 1 : 0);
+          if (chunks > 0) await markCached(rec.id, rec.cachedBytes ?? 0, chunks);
         }
       }
       this.lastError = "";

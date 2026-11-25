@@ -1,12 +1,12 @@
-import { ChevronLeftIcon, ChevronRightIcon, CloudIcon, GripIcon, HashIcon, ImageOffIcon, LockIcon, LogOutIcon, ServerIcon, TimerIcon, Trash2Icon, type LucideIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { HardDriveDownloadIcon, ChevronLeftIcon, ChevronRightIcon, CloudIcon, GripIcon, HashIcon, ImageOffIcon, LockIcon, LogOutIcon, ServerIcon, TimerIcon, Trash2Icon, type LucideIcon } from "lucide-react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { TRASH, type Nav } from "../App";
 import { clearConfig, saveConfig, type DeviceConfig } from "../lib/config";
 import { formatBytes } from "../lib/media";
-import { fileCacheSize } from "../lib/filecache";
+import { fileCacheSize, keepAll, offliner, setKeepAll } from "../lib/filecache";
 import { clearOutbox, listRecords } from "../lib/outbox";
 import { isIOS, isNative, isStandalonePWA } from "../lib/platform";
-import { Vault, type LockKind } from "../lib/vault";
+import { syncOffline, Vault, type LockKind } from "../lib/vault";
 import { LockScreen } from "./LockScreen";
 import { askConfirm, Glass, Icon, IconButton, Sheet, type SheetItem } from "./ui";
 
@@ -30,9 +30,14 @@ const NOUN: Record<LockKind, string> = { pin: "PIN", pattern: "pattern" };
 export function Settings({ vault, cfg, setCfg, go, lock, toast }: Props) {
   const [usage, setUsage] = useState("…");
   const [cached, setCached] = useState<{ files: number; bytes: number } | null>(null);
+  const [cacheAll, setCacheAll] = useState(keepAll());
+  const off = useSyncExternalStore(
+    (fn) => offliner.subscribe(fn),
+    () => offliner.state,
+  );
   useEffect(() => {
     fileCacheSize().then(setCached);
-  }, []);
+  }, [off.done, off.running]);
   const [panel, setPanel] = useState<null | "autolock" | "method">(null);
   const [editing, setEditing] = useState<null | { kind: LockKind; first?: string }>(null);
   const [msg, setMsg] = useState("");
@@ -155,11 +160,54 @@ export function Settings({ vault, cfg, setCfg, go, lock, toast }: Props) {
         <h2 className="list-header">This device</h2>
         <ul className="list">
           <Row
+            icon={HardDriveDownloadIcon}
+            label="Cache all photos"
+            hint={
+              off.running
+                ? `Caching ${off.done} of ${off.total} · ${formatBytes(off.bytesDone)} of ${formatBytes(off.bytesTotal)}`
+                : off.error && cacheAll
+                  ? `Paused: ${off.error}. It resumes next time you open the app.`
+                  : cacheAll
+                    ? "Every photo is kept here, encrypted, so it opens instantly"
+                    : "Download every photo now so even the first open is instant"
+            }
+            toggle={cacheAll}
+            onClick={async () => {
+              if (cacheAll) {
+                await setKeepAll(false);
+                setCacheAll(false);
+                toast("Off. Only recently viewed photos stay cached (up to 1 GB).");
+                return;
+              }
+              const live = vault.index.items.filter((i) => !i.trashed);
+              const need = live.reduce((n, i) => n + i.size, 0);
+              const est = await navigator.storage?.estimate?.().catch(() => undefined);
+              const free = est?.quota !== undefined && est.usage !== undefined ? est.quota - est.usage : undefined;
+              const ok = await askConfirm(
+                "Cache all photos?",
+                `This downloads ${live.length} items (${formatBytes(need)}) into KeepVault's private storage, still encrypted. ` +
+                  (free !== undefined ? `About ${formatBytes(free)} is available. ` : "") +
+                  "Use Wi-Fi if your data is limited.",
+                "Cache all",
+              );
+              if (!ok) return;
+              await setKeepAll(true);
+              setCacheAll(true);
+              syncOffline(vault);
+            }}
+          />
+          <Row
             icon={ImageOffIcon}
             label="Clear photos saved on this device"
-            hint="Viewed photos are kept here, encrypted, so they open instantly (up to 1 GB)"
+            hint={
+              cacheAll
+                ? "Also turns off Cache all photos"
+                : "Viewed photos are kept here, encrypted, so they open instantly (up to 1 GB)"
+            }
             value={cached ? `${cached.files} · ${formatBytes(cached.bytes)}` : undefined}
             onClick={async () => {
+              await setKeepAll(false);
+              setCacheAll(false);
               await Vault.clearLocalCache();
               setCached({ files: 0, bytes: 0 });
               toast("Cleared. Photos will download again when opened.");
@@ -239,7 +287,16 @@ export function Settings({ vault, cfg, setCfg, go, lock, toast }: Props) {
   );
 }
 
-function Row(p: { icon: LucideIcon; label: string; value?: string; hint?: string; danger?: boolean; chevron?: boolean; onClick?: () => void }) {
+function Row(p: {
+  icon: LucideIcon;
+  label: string;
+  value?: string;
+  hint?: string;
+  danger?: boolean;
+  chevron?: boolean;
+  toggle?: boolean;
+  onClick?: () => void;
+}) {
   const body = (
     <>
       <Icon icon={p.icon} className="row-icon" />
@@ -249,12 +306,19 @@ function Row(p: { icon: LucideIcon; label: string; value?: string; hint?: string
       </span>
       {p.value && <span className="row-value">{p.value}</span>}
       {p.chevron && <Icon icon={ChevronRightIcon} className="row-chevron" />}
+      {p.toggle !== undefined && <span className={`switch ${p.toggle ? "on" : ""}`} aria-hidden="true" />}
     </>
   );
   return (
     <li>
       {p.onClick ? (
-        <button type="button" className={`row ${p.danger ? "danger" : ""}`} onClick={p.onClick}>
+        <button
+          type="button"
+          className={`row ${p.danger ? "danger" : ""}`}
+          role={p.toggle !== undefined ? "switch" : undefined}
+          aria-checked={p.toggle}
+          onClick={p.onClick}
+        >
           {body}
         </button>
       ) : (

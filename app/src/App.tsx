@@ -11,7 +11,7 @@ import { onBackButton, pickMedia } from "./lib/platform";
 import { installPrivacyShield } from "./lib/privacy";
 import { Api } from "./lib/api";
 import { uploader } from "./lib/outbox";
-import { Vault, type Item, type LockKind, type PendingItem } from "./lib/vault";
+import { syncOffline, Vault, type Item, type LockKind, type PendingItem } from "./lib/vault";
 
 export const TRASH = "__trash__";
 
@@ -231,6 +231,12 @@ function Unlocked({
   const stagingRef = useRef(staging);
   stagingRef.current = staging;
   useEffect(() => () => stagingRef.current.forEach((u) => u.previewUrl && URL.revokeObjectURL(u.previewUrl)), []);
+
+  // "Cache all photos": pick up photos added on other devices, a few seconds after changes settle.
+  useEffect(() => {
+    const t = setTimeout(() => syncOffline(vault), 4000);
+    return () => clearTimeout(t);
+  }, [vault, vault.version]);
 
   // Older items were dated by file time; quietly re-read their real "taken" dates.
   useEffect(() => {
